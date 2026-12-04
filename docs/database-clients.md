@@ -59,7 +59,7 @@ in-memory database and PGlite 0.5.8.
 | `query('A; B')` without parameters | runs; `rows` is `undefined` | runs; `rows` holds one array per statement | runs; `rows` holds one array per statement | refused: `cannot insert multiple commands into a prepared statement` |
 | `maxParameters()` | 65 535 | 65 533 (since 1.0.34: postgres.js refuses 65 534 and more itself) | 65 535 | 32 767 (since 1.0.29) |
 | `supportsBinaryArrayResults()` | `true` | `true` | `false`; `true` with `prepare: false` | `true` |
-| `losesNumericZeroScale()` | `false` | `false` | `true`; `false` with `prepare: false` | `false` |
+| `losesNumericZeroScale()` | `false` | `false` | `true` up to Bun 1.4.2, `false` with `prepare: false`; `false` from Bun 1.4.3 | `false` |
 | `connect()` session | a checked-out pool client | `sql.reserve()` (postgres 3.4+) | `sql.reserve()` | a lease of the one session |
 | Second `release()` | throws node-postgres's error | no-op | no-op | no-op |
 | `end()` / `db.dispose()` on an instance you passed in | leaves it open | leaves it open | leaves it open | leaves it open |
@@ -311,7 +311,7 @@ const overSql = new BunClient(new Bun.SQL('postgres://postgres:password@localhos
 | | default (prepared, binary results) | `prepare: false` (unnamed statements, text results) |
 |---|---|---|
 | `supportsBinaryArrayResults()` | `false`: collections aggregate with `json_agg` instead of `array_agg`, and a projected `agg.arrayAgg()` or `g.arrayAgg()` (since 1.0.31) travels as JSON too ([SQL Expression Helpers](./guides/sql-expressions.md#aggregate-inside-an-expression-agg)) | `true`: `array_agg` kept |
-| Scaled numeric zero (`0.0000::numeric(20,4)`) | read as `"0"`; restored for columns declared with a scale | `"0.0000"` |
+| Scaled numeric zero (`0.0000::numeric(20,4)`) | `"0.0000"` from Bun 1.4.3; up to Bun 1.4.2 read as `"0"`, restored for columns declared with a scale | `"0.0000"` |
 | Multidimensional array result | fails: `ERR_POSTGRES_MULTIDIMENSIONAL_ARRAY_NOT_SUPPORTED_YET` (read it as text, or use `prepare: false`) | `[[1, 2], [3, 4]]` |
 | Cost | – | a re-parse per query (about 0.05 ms, per the client's source) |
 
@@ -340,8 +340,9 @@ setting); pass options to get text mode.
 - Through the binary protocol Bun decodes an `int4[]` column as an `Int32Array` and a `float4[]` as a
   `Float32Array`; `BunClient` hands them over as plain arrays, as the other drivers do (`int8[]`
   elements as strings: `["1", "2"]`).
-- A numeric zero read through the binary protocol loses its scale (`"0"` for `0.0000`); non-zero
-  values keep it. It is a Bun decoder divergence the repository's
+- Up to Bun 1.4.2, a numeric zero read through the binary protocol loses its scale (`"0"` for `0.0000`);
+  non-zero values keep it, and Bun 1.4.3 keeps it too (`losesNumericZeroScale()` is then `false`, since
+  linkgress 1.0.46). It is a Bun decoder divergence the repository's
   [Bun.SQL contract tests](https://github.com/brunolau/linkgress-orm/blob/main/tests/database/bun-sql-contract.test.ts) pin, so a fixed Bun shows up
   there. linkgress restores the scale of a column declared with one
   (`decimal('amount', 10, 2)`) in entity rows, projections, one-value selections and every

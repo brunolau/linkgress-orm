@@ -1,6 +1,7 @@
 import type { DbColumn } from '../entity/db-column';
 import type { Subquery } from './subquery';
 import { toPgArrayLiteral } from '../types/custom-types';
+import { GroupedKeyColumns } from './grouped-key-columns';
 
 /**
  * SQL condition types
@@ -244,6 +245,8 @@ export interface SqlBuildContext {
    * value it leaves alone. A grouped query's HAVING sets it: an aggregate ref (`g.count()`,
    * `g.sum(r => r.x)`) renders as the aggregate, and, over a grouped subquery, a grouping key as that
    * subquery's column. Consulted for comparison operands and for the values interpolated into `sql`.
+   * It holds for the builds in THIS context; a subquery that builds in a context of its own reads a
+   * grouping key through GroupedKeyColumns instead (see {@link substitutedSql}).
    */
   substitute?: (value: object, context: SqlBuildContext) => string | undefined;
   /**
@@ -268,6 +271,16 @@ export interface SqlBuildContext {
  */
 export class Placeholder<TName extends string = string> {
   constructor(public readonly name: TName) {}
+}
+
+/**
+ * What `value` renders as instead of its own SQL, `undefined` when it renders as itself: the context's
+ * substitution (a grouped query's SELECT and HAVING, a RETURNING expression), else — for a grouping key that a
+ * subquery building in a context of its own correlates on — the grouped subquery's column it is
+ * ({@link GroupedKeyColumns}).
+ */
+function substitutedSql(value: object, context: SqlBuildContext | undefined): string | undefined {
+  return context?.substitute?.(value, context) ?? GroupedKeyColumns.columnOf(value);
 }
 
 /** The type mapper a FieldRef or fragment carries, if any. @internal */
@@ -365,8 +378,8 @@ export abstract class WhereConditionBase {
    * Returns the fully qualified column name (with table alias if present)
    */
   protected getDbColumnName<T extends string, V = any>(field: FieldRef<T, V> | T, context?: SqlBuildContext): string {
-    if (context?.substitute && typeof field === 'object' && field !== null) {
-      const substituted = context.substitute(field, context);
+    if (typeof field === 'object' && field !== null) {
+      const substituted = substitutedSql(field, context);
       if (substituted !== undefined) {
         return substituted;
       }
@@ -430,8 +443,8 @@ export abstract class WhereConditionBase {
       return `$${context.paramCounter++}`;
     }
 
-    if (context.substitute && typeof value === 'object' && value !== null) {
-      const substituted = context.substitute(value, context);
+    if (typeof value === 'object' && value !== null) {
+      const substituted = substitutedSql(value, context);
       if (substituted !== undefined) {
         return substituted;
       }
@@ -1723,7 +1736,7 @@ export function coalesce(
   }
 
   // No operand maps the result. Over text columns the result is a text and reads as one: through the untyped
-  // conversion a digits-only '90003526000000034' came back as a number, rounded past 2^53. Over any other
+  // conversion a digits-only '12345678901234567' came back as a number, rounded past 2^53. Over any other
   // operand type the fragment stays as it was, so the value reads (and a CTE column of it compares) as before.
   return coalescesText(all) ? fragment.withReadType('text') : fragment;
 }
@@ -2836,8 +2849,8 @@ export class SqlFragment<TValueType = any> extends WhereConditionBase {
 
       if (i < this.values.length) {
         const value = this.values[i];
-        const substituted = context.substitute && (this.isFieldRef(value) || value instanceof SqlFragment)
-          ? context.substitute(value, context)
+        const substituted = this.isFieldRef(value) || value instanceof SqlFragment
+          ? substitutedSql(value, context)
           : undefined;
 
         if (substituted !== undefined) {

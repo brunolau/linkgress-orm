@@ -12,6 +12,25 @@ const BUN_TEXT_PARSING = { dateAsUtc: true, timestampAsUtc: true, bcDateInvalid:
 /** Bun's decoding of a BINARY result: as of a text one, but a timestamp before Christ read as that time. */
 const BUN_BINARY_PARSING = { ...BUN_TEXT_PARSING, bcTimestampInvalid: false } as const;
 
+/**
+ * Whether the Bun of `version` decodes a binary NUMERIC zero with its scale (`0.0000` of a `numeric(20, 4)`), as its
+ * text decoding, pg and postgres.js do. Up to Bun 1.4.2 it read `"0"`; Bun 1.4.3 keeps the digits. Read from the
+ * version: Bun offers no other way to ask, and a probe would cost a round trip. A version that cannot be read (not
+ * under Bun) counts as one that loses the scale. @internal
+ */
+export function bunKeepsBinaryNumericZeroScale(version: string | undefined): boolean {
+  const [major, minor, patch] = (version ?? '').split(/[.+-]/).map(part => Number.parseInt(part, 10));
+
+  if (![major, minor, patch].every(Number.isFinite)) {
+    return false;
+  }
+
+  return major !== 1 ? major > 1 : minor !== 4 ? minor > 4 : patch >= 3;
+}
+
+/** {@link bunKeepsBinaryNumericZeroScale} of the running Bun. */
+const BINARY_NUMERIC_KEEPS_ZERO_SCALE = bunKeepsBinaryNumericZeroScale((globalThis as any).Bun?.version);
+
 // Resolved lazily so the module can be imported under Node
 type BunSql = any;
 
@@ -478,12 +497,12 @@ export class BunClient extends DatabaseClient {
   }
 
   /**
-   * Bun's binary numeric decoder returns `"0"` for a zero with a scale (`0.0000`); text mode keeps
-   * it. Conservatively true where the mode is unknown (a pre-built instance) — restoring a declared
-   * scale is a no-op on a value that kept it.
+   * Bun's binary numeric decoder returned `"0"` for a zero with a scale (`0.0000`) up to Bun 1.4.2 (see
+   * bunKeepsBinaryNumericZeroScale); text mode keeps it. Conservatively true where the mode is unknown (a
+   * pre-built instance) on such a Bun — restoring a declared scale is a no-op on a value that kept it.
    */
   losesNumericZeroScale(): boolean {
-    return !this.usesTextResults;
+    return !this.usesTextResults && !BINARY_NUMERIC_KEEPS_ZERO_SCALE;
   }
 
   /**
@@ -501,7 +520,7 @@ export class BunClient extends DatabaseClient {
   parseTypedText(oid: number, text: string, read?: TypedTextRead): unknown {
     const binary = !this.usesTextResults && read?.parameterized === true;
 
-    if (oid === 1700 && binary && /^-?0\.0+$/.test(text)) {
+    if (oid === 1700 && binary && !BINARY_NUMERIC_KEEPS_ZERO_SCALE && /^-?0\.0+$/.test(text)) {
       return '0';
     }
 
@@ -525,7 +544,7 @@ export class BunClient extends DatabaseClient {
     }
 
     const binary = !this.usesTextResults && read?.parameterized === true;
-    const scaledZero = oid === 1700 && binary;
+    const scaledZero = oid === 1700 && binary && !BINARY_NUMERIC_KEEPS_ZERO_SCALE;
     const base = binary ? BUN_BINARY_PARSING : BUN_TEXT_PARSING;
     const parsing = this.sql?.options?.bigint === true ? { ...base, int8AsBigInt: true } : base;
     const datesAsStrings = this.datesAsStrings;

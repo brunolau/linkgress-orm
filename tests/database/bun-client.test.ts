@@ -55,7 +55,7 @@ mock.module('bun:sql', () => {
 });
 
 // Import after mocking
-import { BunClient } from '../../src/database/bun-client';
+import { BunClient, bunKeepsBinaryNumericZeroScale } from '../../src/database/bun-client';
 import { TransactionalClient } from '../../src/database/database-client.interface';
 
 describe('BunClient', () => {
@@ -454,11 +454,27 @@ describe('BunClient parameter normalization', () => {
     expect(params[0]).toBe(date);
   });
 
-  test('a numeric zero loses its scale only in prepared (binary) mode — and the client says so', () => {
-    // Bun's binary numeric decoder reads numeric(20, 4) 0.0000 as "0"; text results keep "0.0000".
-    // The ORM restores the scale of a declared numeric(p, s) zero from this flag.
-    expect(clientCapturing(false).client.losesNumericZeroScale()).toBe(true);
+  // Bun's binary numeric decoder read numeric(20, 4) 0.0000 as "0" up to Bun 1.4.2; text results keep "0.0000", and
+  // so does the binary decoder of Bun 1.4.3. The ORM restores the scale of a declared numeric(p, s) zero from this flag.
+  const binaryLosesZeroScale = !bunKeepsBinaryNumericZeroScale(Bun.version);
+
+  test('which Bun decodes a binary numeric zero with its scale: 1.4.3 on', () => {
+    for (const version of ['1.4.3', '1.4.4', '1.5.0', '1.10.0', '2.0.0', '1.4.3-canary.12+abc']) {
+      expect([version, bunKeepsBinaryNumericZeroScale(version)]).toEqual([version, true]);
+    }
+
+    for (const version of ['1.4.2', '1.4.0', '1.3.14', '1.2.23', '0.9.0', '', 'unknown', undefined]) {
+      expect([version, bunKeepsBinaryNumericZeroScale(version)]).toEqual([version, false]);
+    }
+  });
+
+  test('a numeric zero loses its scale only in prepared (binary) mode of a Bun before 1.4.3 — and the client says so', () => {
+    expect(clientCapturing(false).client.losesNumericZeroScale()).toBe(binaryLosesZeroScale);
     expect(clientCapturing(true).client.losesNumericZeroScale()).toBe(false);
+    // as the client reads a value in a QueryBatch: as Bun delivers it
+    expect(clientCapturing(false).client.parseTypedText(1700, '0.0000', { parameterized: true })).toBe(binaryLosesZeroScale ? '0' : '0.0000');
+    expect(clientCapturing(false).client.typedTextParser(1700, { parameterized: true })('0.0000')).toBe(binaryLosesZeroScale ? '0' : '0.0000');
+    expect(clientCapturing(true).client.parseTypedText(1700, '0.0000', { parameterized: true })).toBe('0.0000');
   });
 
   test('a transaction\'s client answers like the client it runs on', () => {
@@ -466,7 +482,7 @@ describe('BunClient parameter normalization', () => {
     const prepared = new TransactionalClient(async () => ({ rows: [], rowCount: 0 }), clientCapturing(false).client);
     const text = new TransactionalClient(async () => ({ rows: [], rowCount: 0 }), clientCapturing(true).client);
 
-    expect(prepared.losesNumericZeroScale()).toBe(true);
+    expect(prepared.losesNumericZeroScale()).toBe(binaryLosesZeroScale);
     expect(text.losesNumericZeroScale()).toBe(false);
   });
 });
