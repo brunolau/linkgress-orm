@@ -16,7 +16,7 @@ export interface TypedTextRead {
   /**
    * Whether the statement binds parameters. A driver may decode the results of a parameterised
    * statement otherwise than those of a statement without any: Bun's SQL client decodes them through
-   * the binary protocol (unless `prepare: false`), which drops a numeric zero's scale and reads a
+   * the binary protocol (unless `prepare: false`), which drops a numeric zero's scale (up to Bun 1.4.2) and reads a
    * timestamp before Christ that its text decoding cannot.
    */
   readonly parameterized?: boolean;
@@ -230,7 +230,7 @@ export abstract class DatabaseClient {
 
   /**
    * Whether a numeric ZERO read through this client loses its scale — `0.0000` arriving as `"0"`
-   * (Bun's binary numeric decoder; every other value keeps its scale). The query builders then
+   * (Bun's binary numeric decoder up to Bun 1.4.2; every other value keeps its scale). The query builders then
    * restore it for a column declared with one (`decimal('price', 10, 4)`).
    * Default: false.
    */

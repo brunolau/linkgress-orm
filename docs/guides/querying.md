@@ -2792,8 +2792,10 @@ ORDER BY "day" ASC
 ```
 
 Grouping by an expression wraps the rows in a subquery (`"q1"`) that computes each key once and projects
-each aggregate argument once (`"__arg<n>"`); HAVING and ORDER BY read its columns, and everything below works
-the same over it.
+each aggregate argument once (`"__arg<n>"`); HAVING and ORDER BY read its columns, and so does a subquery in the
+SELECT or HAVING that correlates on a key (`exists(db.t.where(t => eq(t.dayId, g.key.day))…)` reads `"q1"."day"`,
+since 1.0.46). A query grouped by an expression nested in its SELECT or HAVING wraps its own rows as `"q2"`, so it
+reads an enclosing key as `"q1"."<key>"` too. Everything below works the same over it.
 
 <a id="aggregates"></a>
 

@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
-import { and, between, eq, FieldRef, gt, gte, inArray, isNotNull, lt, lte, ne, not, or, sql } from '../../src';
+import { and, between, eq, exists, FieldRef, gt, gte, inArray, inSubquery, isNotNull, lt, lte, ne, not, or, sql } from '../../src';
 import { createLibraryFixture, disposeLibraryFixture, LibraryFixture } from '../utils/library-fixture';
 import { createExpressionFixture, disposeExpressionFixture, ExpressionFixture } from '../utils/expression-fixture';
 import { seedTestData, withDatabase } from '../utils/test-database';
@@ -302,6 +302,170 @@ describe('grouped queries', () => {
 
         expect(rows.map(r => r.cat)).toEqual([fx.ids.hardback, fx.ids.paperback].sort((a, b) => a - b));
         expect(statement()).toContain('HAVING "q1"."initial" = $');
+      });
+
+      test('a subquery correlated on the keys reads them as the subquery columns, in the HAVING and in the SELECT', async () => {
+        // A subquery builds its statement in a context of its own: the keys rendered there as the
+        // columns they are computed from, which only the grouped subquery reads — 42P01 "missing
+        // FROM-clause entry for table lib_editions" — and, in a subquery over that same table, as the
+        // subquery row's own column (below)
+        fx.resetCapture();
+        const kept = await byInitial()
+          .having(g => exists(fx.db.libCategories
+            .where(c => and(eq(c.id, g.key.cat), eq(c.code, 'HB'), eq(g.key.initial, 'E')))
+            .select(c => ({ id: c.id }))
+            .asSubquery()))
+          .select(g => ({ cat: g.key.cat, n: g.count() }))
+          .toList();
+
+        expect(kept).toEqual([{ cat: fx.ids.hardback, n: 2 }]);
+        expect(statement()).toContain('WHERE ("lib_categories"."id" = "q1"."cat" AND "lib_categories"."code" = $');
+        expect(statement()).toContain('AND "q1"."initial" = $');
+
+        // The key as the operand of a subquery condition reads the same column
+        fx.resetCapture();
+        const listed = await byInitial()
+          .having(g => inSubquery(g.key.cat, fx.db.libCategories.where(c => eq(c.code, 'HB')).select(c => c.id).asSubquery('array')))
+          .select(g => ({ cat: g.key.cat, n: g.count() }))
+          .toList();
+
+        expect(listed).toEqual([{ cat: fx.ids.hardback, n: 2 }]);
+        expect(statement()).toContain('HAVING "q1"."cat" IN (SELECT');
+
+        // Over the table the keys are computed from, the key read as the subquery row's own column: the
+        // correlation compared that row with itself and kept every group, without an error
+        fx.resetCapture();
+        const own = await byInitial()
+          .having(g => exists(fx.db.libEditions
+            .where(e => and(eq(e.categoryId, g.key.cat), eq(e.label, 'E-5')))
+            .select(e => ({ id: e.id }))
+            .asSubquery()))
+          .select(g => ({ cat: g.key.cat, n: g.count() }))
+          .toList();
+
+        expect(own).toEqual([{ cat: fx.ids.paperback, n: 3 }]);
+        expect(statement()).toContain('WHERE ("lib_editions"."category_id" = "q1"."cat" AND "lib_editions"."label" = $');
+
+        fx.resetCapture();
+        const flagged = await byInitial()
+          .select(g => ({
+            cat: g.key.cat,
+            hardback: exists(fx.db.libCategories
+              .where(c => and(eq(c.id, g.key.cat), eq(c.code, 'HB')))
+              .select(c => ({ id: c.id }))
+              .asSubquery()),
+          }))
+          .orderBy(r => r.cat)
+          .toList();
+
+        expect(flagged).toEqual([
+          { cat: fx.ids.hardback, hardback: true },
+          { cat: fx.ids.paperback, hardback: false },
+        ].sort((a, b) => a.cat - b.cat));
+        expect(statement()).toContain('WHERE ("lib_categories"."id" = "q1"."cat" AND "lib_categories"."code" = $');
+      });
+
+      test('in the grouped subquery itself a key is the column it is computed from (an aggregate argument)', async () => {
+        // "q1"."cat" is the key above the grouped subquery only: in its own columns q1 is not in scope
+        const editions = await fx.db.libEditions.select(e => ({ id: e.id, cat: e.categoryId })).toList();
+        const expected = [fx.ids.hardback, fx.ids.paperback]
+          .sort((a, b) => a - b)
+          .map(cat => ({ cat, s: editions.filter(e => e.cat === cat).reduce((sum, e) => sum + e.id * e.cat, 0) }));
+
+        fx.resetCapture();
+        const rows = await byInitial()
+          .select(g => ({ cat: g.key.cat, s: g.sum(r => sql<number>`${r.num} * ${r.cat}`) }))
+          .orderBy(r => r.cat)
+          .toList();
+
+        expect(rows.map(r => ({ cat: r.cat, s: Number(r.s) }))).toEqual(expected);
+        expect(statement()).toContain('"lib_editions"."id" * "lib_editions"."category_id" as "__arg');
+      });
+
+      test('a grouped query nested in the HAVING / SELECT reads the enclosing keys from the enclosing subquery', async () => {
+        // A nested grouped subquery is "q2": both used to be "q1", so the nested one hid the enclosing one. Over
+        // the same table an enclosing key was read as the nested query's key of the same column, compared with
+        // itself and kept every group; over another table it named the table the keys are computed from (42P01)
+        const editionsByInitial = () => fx.db.libEditions
+          .select(e2 => ({ i2: sql<string>`substr(${e2.label}, 1, 1)`, c: e2.categoryId }))
+          .groupBy(r => ({ i2: r.i2, c: r.c }));
+
+        fx.resetCapture();
+        const sameTable = await byInitial()
+          .having(g => exists(editionsByInitial()
+            .having(h => and(eq(h.key.c, g.key.cat), gt(h.count(), 2)))
+            .select(h => ({ c: h.key.c }))
+            .asSubquery()))
+          .select(g => ({ cat: g.key.cat, n: g.count() }))
+          .toList();
+
+        expect(sameTable).toEqual([{ cat: fx.ids.paperback, n: 3 }]);
+        expect(statement()).toContain('FROM "lib_editions") "q2" GROUP BY "i2", "c" HAVING ("q2"."c" = "q1"."cat" AND COUNT(*) > $');
+
+        fx.resetCapture();
+        const counted = await byInitial()
+          .select(g => ({
+            cat: g.key.cat,
+            n: editionsByInitial()
+              .having(h => eq(h.key.c, g.key.cat))
+              .select(h => ({ n: h.count() }))
+              .asSubquery('scalar')
+              .asExpression<number>(),
+          }))
+          .orderBy(r => r.cat)
+          .toList();
+
+        expect(counted).toEqual([{ cat: fx.ids.hardback, n: 2 }, { cat: fx.ids.paperback, n: 3 }].sort((a, b) => a.cat - b.cat));
+        expect(statement()).toContain('HAVING "q2"."c" = "q1"."cat") as "n"');
+
+        fx.resetCapture();
+        const otherTable = await byInitial()
+          .having(g => exists(fx.db.libCategories
+            .select(c => ({ k: sql<string>`lower(${c.code})`, id: c.id }))
+            .groupBy(r => ({ k: r.k, id: r.id }))
+            .having(h => and(eq(h.key.id, g.key.cat), eq(h.key.k, 'hb')))
+            .select(h => ({ id: h.key.id }))
+            .asSubquery()))
+          .select(g => ({ cat: g.key.cat, n: g.count() }))
+          .toList();
+
+        expect(otherTable).toEqual([{ cat: fx.ids.hardback, n: 2 }]);
+        expect(statement()).toContain('HAVING ("q2"."id" = "q1"."cat" AND "q2"."k" = $');
+
+        // Two levels down, a subquery reads the key of each grouped query by its own subquery
+        fx.resetCapture();
+        const deep = await byInitial()
+          .having(g => exists(editionsByInitial()
+            .having(h => exists(fx.db.libCategories
+              .where(c => and(eq(c.id, g.key.cat), eq(c.id, h.key.c), eq(c.code, 'PB')))
+              .select(c => ({ id: c.id }))
+              .asSubquery()))
+            .select(h => ({ c: h.key.c }))
+            .asSubquery()))
+          .select(g => ({ cat: g.key.cat, n: g.count() }))
+          .toList();
+
+        expect(deep).toEqual([{ cat: fx.ids.paperback, n: 3 }]);
+        expect(statement()).toContain('WHERE ("lib_categories"."id" = "q1"."cat" AND "lib_categories"."id" = "q2"."c" AND "lib_categories"."code" = $');
+      });
+
+      test('a grouped subquery correlated to an enclosing row over the same table compares its key with that row', async () => {
+        // The enclosing row's column was read as the grouped query's key of the same column: the HAVING compared
+        // the key with itself, every edition passed
+        fx.resetCapture();
+        const rows = await fx.db.libEditions
+          .where(e => exists(fx.db.libEditions
+            .select(e2 => ({ i2: sql<string>`substr(${e2.label}, 1, 1)`, c: e2.categoryId }))
+            .groupBy(r => ({ i2: r.i2, c: r.c }))
+            .having(h => and(eq(h.key.c, e.categoryId), gt(h.count(), 2)))
+            .select(h => ({ c: h.key.c }))
+            .asSubquery()))
+          .select(e => ({ label: e.label }))
+          .orderBy(r => r.label)
+          .toList();
+
+        expect(rows.map(r => r.label)).toEqual(['E-2', 'E-4', 'E-5']);
+        expect(statement()).toContain('HAVING ("q1"."c" = "lib_editions"."category_id" AND COUNT(*) > $');
       });
     });
 

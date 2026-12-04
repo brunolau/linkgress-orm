@@ -23,6 +23,7 @@ import {
 import { DbCte, isCte, projectedValueRef } from './cte-builder';
 import { assertStatementLevelCtes, cteDeclarationAt, declareStatementCtes, isStatementCte, withCteDependencies } from './cte-builder';
 import { formatJoinValue, NavigationAliasPlan } from './join-utils';
+import { GroupedKeyColumns } from './grouped-key-columns';
 import { agg, AggregateFragment, projectedValueRoot, scalarSubqueryRead, selectorProjectingConditions } from './sql-functions';
 import { lateralSetJoinsSql, lateralSetRefs } from './set-returning';
 import type { LateralSetJoin } from './set-returning';
@@ -1734,7 +1735,12 @@ export class GroupedSelectQueryBuilder<TSelection, TOriginalRow, TGroupingKey> {
     const innerSelectParts: string[] = [];
     const groupByAliases: string[] = [];
     const keyAliases = new Map<object, string>();
+    // Each key as the subquery's column, for the subqueries of the SELECT / HAVING that build in a context of
+    // their own (see GroupedKeyColumns)
+    const keyColumns = new Map<object, string>();
     const argumentAliases = new Map<unknown, string>();
+    // "q1", or past the grouped subqueries of the queries this one is nested in: theirs stay in scope in it
+    const subquery = GroupedKeyColumns.subqueryAlias();
 
     // Renders an expression of the joined rows, never through the outer query's substitutions
     const renderInner = (expression: WhereConditionBase): string => {
@@ -1742,7 +1748,7 @@ export class GroupedSelectQueryBuilder<TSelection, TOriginalRow, TGroupingKey> {
       buildContext.substitute = undefined;
 
       try {
-        return expression.buildSql(buildContext);
+        return GroupedKeyColumns.renderInsideSubquery(keyColumns, () => expression.buildSql(buildContext));
       } finally {
         buildContext.substitute = substitute;
       }
@@ -1756,13 +1762,17 @@ export class GroupedSelectQueryBuilder<TSelection, TOriginalRow, TGroupingKey> {
       }
       groupByAliases.push(`"${key}"`);
       keyAliases.set(value, key);
+      keyColumns.set(value, `"${subquery}"."${key}"`);
     }
 
-    // A grouping key, also when the condition reads it through another ref to the same column
+    // A grouping key, also when the condition reads it through another ref to the same column of this query's
+    // row. Not a column of another query that names the same one: a key of an enclosing grouped query (it is
+    // that query's key, see GroupedKeyColumns) or a column of an enclosing query's row (a correlation) — read
+    // as this query's key, the condition compared the key with itself and held for every group.
     const keyAliasOf = (value: object): string | undefined => {
       const alias = keyAliases.get(value);
 
-      if (alias !== undefined || !isFieldRefValue(value)) {
+      if (alias !== undefined || !isFieldRefValue(value) || isForeignChainRef(value, this.chainId) || GroupedKeyColumns.isKey(value)) {
         return alias;
       }
 
@@ -1779,12 +1789,13 @@ export class GroupedSelectQueryBuilder<TSelection, TOriginalRow, TGroupingKey> {
 
     // A key or an argument renders qualified by the subquery ("q1"."id"): a subquery nested in the
     // SELECT or the HAVING (an aliased scope, a set or CTE-rooted subquery) renders it in its OWN
-    // scope, where a bare "id" is its own table's column — the correlation compared a row with itself
+    // scope, where a bare "id" is its own table's column — the correlation compared a row with itself.
+    // A subquery that builds in a context of its own (asSubquery()) reads the keys through keyColumns.
     const renderer: GroupedRenderer = {
       argument: (argument, aggregate) => {
         const keyAlias = typeof argument === 'object' && argument !== null ? keyAliasOf(argument) : undefined;
         if (keyAlias !== undefined) {
-          return `"q1"."${keyAlias}"`;
+          return `"${subquery}"."${keyAlias}"`;
         }
 
         // The same column or expression is projected once
@@ -1809,25 +1820,25 @@ export class GroupedSelectQueryBuilder<TSelection, TOriginalRow, TGroupingKey> {
           argumentAliases.set(identity, alias);
         }
 
-        return `"q1"."${alias}"`;
+        return `"${subquery}"."${alias}"`;
       },
       key: value => {
         const alias = keyAliasOf(value);
-        return alias === undefined ? undefined : `"q1"."${alias}"`;
+        return alias === undefined ? undefined : `"${subquery}"."${alias}"`;
       },
     };
 
     // Step 2: the outer query over the subquery's columns (its SELECT and HAVING add the aggregate
     // arguments to the subquery as they go, so the subquery is assembled last)
-    const outerSelectParts = this.buildSelectParts(state, renderer, buildContext);
-    const havingClause = this.buildHavingClause(state, renderer, buildContext);
+    const outerSelectParts = GroupedKeyColumns.render(keyColumns, () => this.buildSelectParts(state, renderer, buildContext));
+    const havingClause = GroupedKeyColumns.render(keyColumns, () => this.buildHavingClause(state, renderer, buildContext));
     const orderByClause = this.buildGroupedOrderByClause();
     const limitClause = this.buildLimitClause();
 
     const innerQuery = `SELECT ${innerSelectParts.join(', ')}\nFROM ${baseFromClause}\n${whereClause}`.trim();
     const groupByClause = `GROUP BY ${groupByAliases.join(', ')}`;
 
-    const finalQuery = `SELECT ${outerSelectParts.join(', ')}\nFROM (${innerQuery}) "q1"\n${groupByClause}\n${havingClause}\n${orderByClause}\n${limitClause}`.trim();
+    const finalQuery = `SELECT ${outerSelectParts.join(', ')}\nFROM (${innerQuery}) "${subquery}"\n${groupByClause}\n${havingClause}\n${orderByClause}\n${limitClause}`.trim();
 
     return {
       sql: finalQuery,

@@ -11466,28 +11466,31 @@ export class CollectionQueryBuilder<TItem = any> {
 
   /**
    * Get minimum value (supports magic SQL in selector)
-   * Returns SqlFragment for automatic type resolution in selectors.
+   * Returns SqlFragment for automatic type resolution in selectors: the value of the column or expression the
+   * selector returns, as its mapper reads it (`min(p => p.publishedAt)` is the column's date or time type, a
+   * text column's minimum its string) — or null for no item. It used to be typed `number | null` whatever it read.
    * A terminal READ: captures a snapshot, persists nothing on this builder
    * (see {@link captureSnapshot}).
    */
-  min<TSelection>(selector?: (item: TItem) => TSelection): SqlFragment<number | null> {
+  min<TSelection = number>(selector?: (item: TItem) => TSelection): SqlFragment<ResolveFieldRefs<TSelection> | null> {
     const snapshot = this.captureSnapshot();
     snapshot.aggregateOver(selector);
     snapshot.aggregationType = 'MIN';
-    return snapshot as unknown as SqlFragment<number | null>;
+    return snapshot as unknown as SqlFragment<ResolveFieldRefs<TSelection> | null>;
   }
 
   /**
    * Get maximum value (supports magic SQL in selector)
-   * Returns SqlFragment for automatic type resolution in selectors.
+   * Returns SqlFragment for automatic type resolution in selectors: the value of the column or expression the
+   * selector returns, as its mapper reads it (see {@link min}) — or null for no item.
    * A terminal READ: captures a snapshot, persists nothing on this builder
    * (see {@link captureSnapshot}).
    */
-  max<TSelection>(selector?: (item: TItem) => TSelection): SqlFragment<number | null> {
+  max<TSelection = number>(selector?: (item: TItem) => TSelection): SqlFragment<ResolveFieldRefs<TSelection> | null> {
     const snapshot = this.captureSnapshot();
     snapshot.aggregateOver(selector);
     snapshot.aggregationType = 'MAX';
-    return snapshot as unknown as SqlFragment<number | null>;
+    return snapshot as unknown as SqlFragment<ResolveFieldRefs<TSelection> | null>;
   }
 
   /**

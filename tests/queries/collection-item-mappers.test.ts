@@ -202,8 +202,9 @@ describe('type mappers on the columns of a collection item', () => {
             .orderBy(o => o.id)
             .toList();
 
-          expect<unknown>(perOrder.map(o => o.last)).toEqual([at(14, 0), at(18, 45)]);
-          expect<unknown>(perOrder.map(o => o.authorSeen)).toEqual([new Date('2025-03-15T08:00:00Z'), new Date('2025-06-20T14:30:00Z')]);
+          // typed as the columns they read: they were typed number | null (1.0.46)
+          expect(perOrder.map(o => o.last)).toEqual([at(14, 0), at(18, 45)]);
+          expect(perOrder.map(o => o.authorSeen)).toEqual([new Date('2025-03-15T08:00:00Z'), new Date('2025-06-20T14:30:00Z')]);
 
           // nested in a collection's projection
           const nested = await db.users

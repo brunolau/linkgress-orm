@@ -373,14 +373,14 @@ describe.each([
     }
   });
 
-  test('KNOWN DIVERGENCE: a numeric zero read back through the binary protocol loses its scale', async () => {
-    // Bun's binary numeric decoder returns "0" for any zero with a scale ("0.0000", "0.00"); its
-    // text decoding, pg and postgres.js keep the digits. Non-zero values keep their scale too.
-    // Pinned so a Bun that fixes it shows up here.
+  test('a numeric zero read back through the binary protocol loses its scale exactly when the client says so', async () => {
+    // Up to Bun 1.4.2 the binary numeric decoder returned "0" for any zero with a scale ("0.0000", "0.00"); its text
+    // decoding, pg and postgres.js keep the digits, and so does the binary decoder from Bun 1.4.3. Non-zero values
+    // keep their scale too. The client's flag is what the ORM restores declared scales from.
     const zero = await one('SELECT CAST(\'0.0000\' AS numeric(20, 4)) AS v WHERE CAST($1 AS integer) = 1', [1]);
     const half = await one('SELECT CAST(\'0.5000\' AS numeric(20, 4)) AS v WHERE CAST($1 AS integer) = 1', [1]);
 
-    expect(zero).toBe(prepare ? '0' : '0.0000');
+    expect(zero).toBe(client.losesNumericZeroScale() ? '0' : '0.0000');
     expect(half).toBe('0.5000');
   });
 });

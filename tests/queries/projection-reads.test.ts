@@ -360,12 +360,12 @@ describe('navigation columns', () => {
 
 describe('coalesce over columns', () => {
   // Over text columns COALESCE's result is a text: a digits-only value is a name (a document number), not a
-  // number. It used to read through the untyped conversion — '90003526000000034' came back as the number
-  // 90003526000000030 (rounded past 2^53), '01234' as 1234.
+  // number. It used to read through the untyped conversion — '12345678901234567' came back as the number
+  // 12345678901234568 (rounded past 2^53), '01234' as 1234.
   test('over text columns a digits-only value stays text — root, navigation, nested, literal fallback', async () => {
     await withDatabase(async db => {
       await seedTestData(db);
-      const zip = await db.users.insert({ username: '90003526000000034', email: '01234', age: 7 }).returning();
+      const zip = await db.users.insert({ username: '12345678901234567', email: '01234', age: 7 }).returning();
       await db.posts.insert({ title: 'coalesce post', userId: zip.id, views: 1 });
 
       const root = await db.users
@@ -381,8 +381,8 @@ describe('coalesce over columns', () => {
         .select(p => ({ number: coalesce(p.user!.username, p.title) }))
         .first();
 
-      expect(root).toEqual({ number: '90003526000000034', fallback: '01234', nested: { number: '90003526000000034' } });
-      expect(navigated).toEqual({ number: '90003526000000034' });
+      expect(root).toEqual({ number: '12345678901234567', fallback: '01234', nested: { number: '12345678901234567' } });
+      expect(navigated).toEqual({ number: '12345678901234567' });
     });
   });
 

@@ -3142,9 +3142,10 @@ export interface EntityCollectionQuery<TEntity extends DbEntity> {
   limit(count: number): this;
   offset(count: number): this;
 
-  // Aggregations (return SqlFragment for automatic type resolution in selectors)
-  min<TSelection>(selector: (item: EntityQuery<TEntity>) => TSelection): SqlFragment<number | null>;
-  max<TSelection>(selector: (item: EntityQuery<TEntity>) => TSelection): SqlFragment<number | null>;
+  // Aggregations (return SqlFragment for automatic type resolution in selectors). min() / max() are the value
+  // the selector selects, as its column's mapper reads it — or null for no item; sum() is a number.
+  min<TSelection>(selector: (item: EntityQuery<TEntity>) => TSelection): SqlFragment<UnwrapSelection<TSelection> | null>;
+  max<TSelection>(selector: (item: EntityQuery<TEntity>) => TSelection): SqlFragment<UnwrapSelection<TSelection> | null>;
   sum<TSelection>(selector: (item: EntityQuery<TEntity>) => TSelection): SqlFragment<number | null>;
   count(): SqlFragment<number>;
   exists(): SqlFragment<boolean>;
