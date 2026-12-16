@@ -7737,7 +7737,7 @@ ${joinClauses.join('\n')}`;
         fromClause += `\n${joinTypeStr} (${subquerySql}) AS "${manualJoin.alias}" ON ${condSql}`;
       } else {
         // Regular table join
-        fromClause += `\n${joinTypeStr} "${manualJoin.table}" AS "${manualJoin.alias}" ON ${condSql}`;
+        fromClause += `\n${joinTypeStr} ${this.getQualifiedTableName(manualJoin.table, manualJoin.schema?.schema)} AS "${manualJoin.alias}" ON ${condSql}`;
       }
     }
 
@@ -8151,7 +8151,7 @@ ${joinClauses.join('\n')}`;
         context.paramCounter = subqueryBuildContext.paramCounter;
         fromClause += `\n${joinTypeStr} (${subquerySql}) AS "${manualJoin.alias}" ON ${condSql}`;
       } else {
-        fromClause += `\n${joinTypeStr} "${manualJoin.table}" AS "${manualJoin.alias}" ON ${condSql}`;
+        fromClause += `\n${joinTypeStr} ${this.getQualifiedTableName(manualJoin.table, manualJoin.schema?.schema)} AS "${manualJoin.alias}" ON ${condSql}`;
       }
     }
 
@@ -8666,7 +8666,7 @@ ${joinClauses.join('\n')}`;
         context.paramCounter = subqueryBuildContext.paramCounter;
         fromClause += `\n${joinTypeStr} (${subquerySql}) AS "${manualJoin.alias}" ON ${condSql}`;
       } else {
-        fromClause += `\n${joinTypeStr} "${manualJoin.table}" AS "${manualJoin.alias}" ON ${condSql}`;
+        fromClause += `\n${joinTypeStr} ${this.getQualifiedTableName(manualJoin.table, manualJoin.schema?.schema)} AS "${manualJoin.alias}" ON ${condSql}`;
       }
     }
 
@@ -8817,7 +8817,7 @@ ${joinClauses.join('\n')}`;
         context.paramCounter = subqueryBuildContext.paramCounter;
         fromClause += `\n${joinTypeStr} (${subquerySql}) AS "${manualJoin.alias}" ON ${condSql}`;
       } else {
-        fromClause += `\n${joinTypeStr} "${manualJoin.table}" AS "${manualJoin.alias}" ON ${condSql}`;
+        fromClause += `\n${joinTypeStr} ${this.getQualifiedTableName(manualJoin.table, manualJoin.schema?.schema)} AS "${manualJoin.alias}" ON ${condSql}`;
       }
     }
 

@@ -1,6 +1,7 @@
 import { describe, test, expect } from 'bun:test';
 import { withDatabase } from '../utils/test-database';
-import { eq } from '../../src';
+import { eq, JoinQueryBuilder } from '../../src';
+import { AppDatabase } from '../../debug/schema/appDatabase';
 
 describe('Mixed Schema Support in AppDatabase', () => {
   test('should handle tables in different schemas within same context', async () => {
@@ -240,6 +241,83 @@ describe('Mixed Schema Support in AppDatabase', () => {
         .toList();
 
       expect(postsAfter).toHaveLength(0);
+    });
+  });
+});
+
+/**
+ * A table MANUALLY joined (`innerJoin` / `leftJoin` on a table) is named with its schema, as the FROM root and a
+ * navigation join name theirs. It was named bare — `INNER JOIN "schema_users"` — which PostgreSQL resolves through
+ * the search_path only, so a table of another schema failed with 42P01 (QA_AT-1950).
+ */
+describe('a manually joined table keeps its schema', () => {
+  const seedAndLog = async (db: AppDatabase) => {
+    const ada = await db.schemaUsers.insert({ username: 'ada', email: 'ada@example.com', isActive: true }).returning();
+    const bob = await db.schemaUsers.insert({ username: 'bob', email: 'bob@example.com', isActive: true }).returning();
+    const posts = [
+      await db.schemaPosts.insert({ title: 'First', userId: ada.id }).returning(),
+      await db.schemaPosts.insert({ title: 'Second', userId: ada.id }).returning(),
+      await db.schemaPosts.insert({ title: 'Third', userId: bob.id }).returning(),
+    ];
+    const statements: string[] = [];
+    const logged = new AppDatabase((db as any).client, { logQueries: true, logger: (message: string) => { statements.push(message); } });
+    return { logged, statements, postIdSum: posts.reduce((sum, post) => sum + post.id, 0) };
+  };
+
+  const joinsOf = (statements: string[]) => statements.join('\n').match(/(?:INNER|LEFT) JOIN [^\s]+/g) ?? [];
+
+  test('innerJoin / leftJoin: the row query, count, exists, min / max / sum, a union leg and a grouped query', async () => {
+    await withDatabase(async db => {
+      const { logged, statements, postIdSum } = await seedAndLog(db);
+      const inner = () => logged.schemaPosts
+        .innerJoin(logged.schemaUsers, (p, u) => eq(u.id, p.userId), (p, u) => ({ id: p.id, title: p.title, author: u.username }));
+      const left = () => logged.schemaPosts
+        .leftJoin(logged.schemaUsers, (p, u) => eq(u.id, p.userId), (p, u) => ({ id: p.id, title: p.title, author: u.username }));
+
+      expect(await inner().orderBy(r => r.title).toList()).toEqual([
+        expect.objectContaining({ title: 'First', author: 'ada' }),
+        expect.objectContaining({ title: 'Second', author: 'ada' }),
+        expect.objectContaining({ title: 'Third', author: 'bob' }),
+      ]);
+      expect((await left().orderBy(r => r.title).toList()).map(r => r.author)).toEqual(['ada', 'ada', 'bob']);
+      expect(await inner().count()).toBe(3);
+      expect(await left().exists()).toBe(true);
+      expect(await inner().min(r => r.author)).toBe('ada');
+      expect(await left().max(r => r.author)).toBe('bob');
+      expect(Number(await inner().sum(r => r.id))).toBe(postIdSum);
+      expect((await inner().where(r => eq(r.author, 'ada')).union(left().where(r => eq(r.author, 'bob'))).toList()).length).toBe(3);
+      expect(await inner()
+        .groupBy(r => ({ author: r.author }))
+        .select(g => ({ author: g.key.author, posts: g.count() }))
+        .orderBy(r => r.author)
+        .toList()).toEqual([{ author: 'ada', posts: 2 }, { author: 'bob', posts: 1 }]);
+
+      const joins = joinsOf(statements);
+      expect(joins.length).toBeGreaterThanOrEqual(10);
+      expect(joins.every(join => join.endsWith('"auth"."schema_users"'))).toBe(true);
+    });
+  });
+
+  test('JoinQueryBuilder names its root and its joined table with their schemas', async () => {
+    await withDatabase(async db => {
+      const { logged, statements } = await seedAndLog(db);
+      const users = (logged.schemaUsers as any)._getSchema();
+      const posts = (logged.schemaPosts as any)._getSchema();
+      const client = (logged.schemaPosts as any)._getClient();
+      const executor = (logged.schemaPosts as any)._getExecutor();
+      const on = eq({ __dbColumnName: 'user_id', __tableAlias: 'p' } as any, { __dbColumnName: 'id', __tableAlias: 'u' } as any);
+
+      const fromPosts = new JoinQueryBuilder<any, any>(posts, 'p', users, 'u', 'INNER', on, client, executor);
+      fromPosts._setSelection((p: any, u: any) => ({ title: p.title, author: u.username }));
+      expect((await fromPosts.orderBy((p: any) => p.title).toList()).map((r: any) => r.author)).toEqual(['ada', 'ada', 'bob']);
+
+      const fromUsers = new JoinQueryBuilder<any, any>(users, 'u', posts, 'p', 'LEFT', on, client, executor);
+      fromUsers._setSelection((u: any, p: any) => ({ author: u.username, title: p.title }));
+      expect((await fromUsers.orderBy((u: any) => u.username).toList()).map((r: any) => r.author)).toEqual(['ada', 'ada', 'bob']);
+
+      const sql = statements.join('\n');
+      expect(sql).toContain('INNER JOIN "auth"."schema_users" AS "u"');
+      expect(sql).toContain('FROM "auth"."schema_users" AS "u"');
     });
   });
 });
