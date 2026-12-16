@@ -7,6 +7,7 @@ import { parseOrderBy, getTableAlias } from './query-utils';
 import { createNestedFieldRefProxy, getColumnNameMapForSchema, holdsSqlValue, projectionLiteralSql } from './query-builder';
 import { selectorProjectingConditions } from './sql-functions';
 import { forResultSet } from './shared-values';
+import { getQualifiedTableName } from './sql-utils';
 
 /**
  * Whether a projected value of a join is a value rather than a column or an expression: a literal,
@@ -405,7 +406,7 @@ export class JoinQueryBuilder<TLeft, TRight> {
     }
 
     // Build FROM clause
-    let fromClause = `FROM "${this.leftSchema.name}" AS "${this.leftAlias}"`;
+    let fromClause = `FROM ${getQualifiedTableName(this.leftSchema)} AS "${this.leftAlias}"`;
 
     // Add JOINs
     for (const join of this.joins) {
@@ -417,7 +418,7 @@ export class JoinQueryBuilder<TLeft, TRight> {
       context.paramCounter += condParams.length;
       context.allParams.push(...condParams);
 
-      fromClause += `\n${joinType} "${join.table}" AS "${join.alias}" ON ${condSql}`;
+      fromClause += `\n${joinType} ${getQualifiedTableName(join.schema)} AS "${join.alias}" ON ${condSql}`;
     }
 
     // Build WHERE clause

@@ -1621,7 +1621,10 @@ export class GroupedSelectQueryBuilder<TSelection, TOriginalRow, TGroupingKey> {
         context.paramCounter = subqueryBuildContext.paramCounter;
         baseFromClause += `\n${joinTypeStr} (${subquerySql}) AS "${manualJoin.alias}" ON ${condSql}`;
       } else {
-        baseFromClause += `\n${joinTypeStr} "${manualJoin.table}" AS "${manualJoin.alias}" ON ${condSql}`;
+        const joinTableName = manualJoin.schema?.schema
+          ? `"${manualJoin.schema.schema}"."${manualJoin.table}"`
+          : `"${manualJoin.table}"`;
+        baseFromClause += `\n${joinTypeStr} ${joinTableName} AS "${manualJoin.alias}" ON ${condSql}`;
       }
     }
 
