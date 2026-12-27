@@ -1,7 +1,7 @@
 import { describe, test, expect, beforeEach } from 'bun:test';
-import { createFreshClient } from '../utils/test-database';
+import { createFreshClient, testConnectionConfig } from '../utils/test-database';
 import {
-  DbContext, DbEntityTable, DbModelConfig, DbEntity, DbColumn,
+  DbContext, DbEntityTable, DbModelConfig, DbEntity, DbColumn, DatabaseClient, PostgresClient,
   integer, varchar, boolean as boolColumn, timestamptz, ixNormalized, literal, modulo,
 } from '../../src';
 import { EntityMetadataStore } from '../../src/entity/entity-base';
@@ -160,6 +160,34 @@ class PredCastDb extends DbContext {
   get users(): DbEntityTable<PredCastV> { return this.table(PredCastV); }
   protected override setupModel(model: DbModelConfig): void {
     model.entity(PredCastV, e => { defineColumns(e); e.hasIndex('ix_age_pred', (u: IdxUser) => [u.email]).where('CAST(age AS bigint) = 1'); });
+  }
+}
+
+// ---- The mirror comparison itself: which session it runs on, and what a comparison that fails costs ----
+class OneSessionV extends DbEntity { id!: DbColumn<number>; email!: DbColumn<string>; hash!: DbColumn<string>; username!: DbColumn<string>; active!: DbColumn<boolean>; }
+class UnbuildableV extends DbEntity { id!: DbColumn<number>; email!: DbColumn<string>; hash!: DbColumn<string>; username!: DbColumn<string>; active!: DbColumn<boolean>; }
+
+// Two candidates for the comparison once the database's `ix_email` is rebuilt UNIQUE (seedUniqueEmail): that one
+// genuinely differs from the model; `ix_ts` is only spelled differently (PostgreSQL stores the date literal expanded).
+class OneSessionDb extends DbContext {
+  get users(): DbEntityTable<OneSessionV> { return this.table(OneSessionV); }
+  protected override setupModel(model: DbModelConfig): void {
+    model.entity(OneSessionV, e => {
+      defineColumns(e);
+      e.hasIndex('ix_email', (u: IdxUser) => [u.email]);
+      e.hasIndex('ix_ts', (u: IdxUser) => [u.email]).where("created_at > '2020-01-01'");
+    });
+  }
+}
+// `ix_sig` comes first and cannot be built on the mirror: its expression calls a function that does not exist.
+class UnbuildableDb extends DbContext {
+  get users(): DbEntityTable<UnbuildableV> { return this.table(UnbuildableV); }
+  protected override setupModel(model: DbModelConfig): void {
+    model.entity(UnbuildableV, e => {
+      defineColumns(e);
+      e.hasIndex('ix_sig').withExpression('recreate_idx_missing_fn(username)');
+      e.hasIndex('ix_email', (u: IdxUser) => [u.email]);
+    });
   }
 }
 
@@ -513,4 +541,239 @@ describe('recreate changed indexes (auto-migration)', () => {
       await db.dispose();
     }
   });
+});
+
+// The mirror is a TEMP table, and a TEMP table lives in the session that created it: one comparison has to run on
+// ONE session. A pool hands each statement to whichever connection is free, so the comparison takes a transaction of
+// its own there; inside the caller's transaction it runs between a savepoint and the rollback to it, so that a
+// comparison that fails does not cost the caller its transaction. Either way the mirror is gone when the comparison is.
+describe('the mirror comparison of changed indexes: one session, nothing left behind', () => {
+  beforeEach(() => { (EntityMetadataStore as any).metadata.clear(); });
+
+  // PGlite runs ONE session: a pool that holds two cannot be shown there, and a PostgresClient of the test's own
+  // would not reach the suite's PGlite.
+  const onPglite = process.env.LINKGRESS_TEST_DRIVER === 'pglite';
+
+  const MIRRORS = `SELECT relname FROM pg_class WHERE relname LIKE '\\_lkg\\_idxchk\\_%' ORDER BY relname`;
+
+  /** The warnings the schema manager logs (the rest of its output is dropped). */
+  const captureWarnings = () => {
+    const warnings: string[] = [];
+    const logger = (message: string, level?: string): void => {
+      if (level === 'warn') {
+        warnings.push(message.trim());
+      }
+    };
+
+    return { warnings, logger };
+  };
+
+  const recreated = (ops: MigrationOperation[]): string[] => ops.filter(o => o.type === 'recreate_index').map(o => (o as any).indexName);
+
+  /** The mirror tables left in the next `sessions` sessions the client hands a statement to. */
+  const mirrorsLeftBehind = async (client: DatabaseClient, sessions: number): Promise<string[]> => {
+    const names = new Set<string>();
+    for (let i = 0; i < sessions; i++) {
+      for (const row of (await client.query(MIRRORS)).rows) {
+        names.add(row.relname);
+      }
+    }
+
+    return [...names].sort();
+  };
+
+  /** `db`'s table, created fresh, then `ix_email` rebuilt UNIQUE behind the model's back. */
+  const seedUniqueEmail = async (client: DatabaseClient, db: DbContext): Promise<void> => {
+    await client.query(`DROP TABLE IF EXISTS ${TABLE} CASCADE`);
+    await db.getSchemaManager().ensureCreated();
+    await client.query('DROP INDEX "ix_email"');
+    await client.query(`CREATE UNIQUE INDEX "ix_email" ON ${TABLE} ("email")`);
+  };
+
+  /** The same table for the model whose `ix_sig` cannot be built: the database holds a plain index under that name. */
+  const seedUnbuildable = async (client: DatabaseClient, logger: (message: string, level?: string) => void): Promise<UnbuildableDb> => {
+    await seedUniqueEmail(client, new OneSessionDb(client, { logger: () => undefined }));
+    await client.query(`CREATE INDEX "ix_sig" ON ${TABLE} ("username")`);
+
+    return new UnbuildableDb(client, { logger });
+  };
+
+  const UNBUILDABLE = /Could not verify index "ix_sig" \(function recreate_idx_missing_fn\(character varying\) does not exist\); leaving unchanged/;
+
+  /** Every statement the client runs from here on, in transactions too (the schema manager talks to its client directly). */
+  const recordStatements = (client: DatabaseClient): string[] => {
+    const statements: string[] = [];
+    const query = client.query.bind(client);
+    client.query = ((sql: string, params?: unknown[], options?: unknown) => {
+      statements.push(sql);
+      return query(sql, params as never, options as never);
+    }) as typeof client.query;
+    const transaction = client.transaction.bind(client);
+    client.transaction = (callback => transaction(inner => callback((sql: string, params?: unknown[], options?: unknown) => {
+      statements.push(sql);
+      return inner(sql, params as never, options as never);
+    }))) as typeof client.transaction;
+
+    return statements;
+  };
+
+  test('a mirror is named per comparison: two schema managers of one process do not share a name', async () => {
+    const client = createFreshClient();
+    const db = new OneSessionDb(client, { logger: () => undefined });
+    try {
+      await seedUniqueEmail(client, db);
+      const statements = recordStatements(client);
+
+      await db.getSchemaManager().analyze();
+      await db.getSchemaManager().analyze();
+
+      const mirrors = statements.map(s => /^CREATE TEMP TABLE "(_lkg_idxchk_\d+_\d+)"/.exec(s)?.[1]).filter(Boolean);
+      expect(mirrors).toHaveLength(2);
+      expect(mirrors[0]).not.toBe(mirrors[1]);
+    } finally {
+      await client.query(`DROP TABLE IF EXISTS ${TABLE} CASCADE`);
+      await db.dispose();
+    }
+  });
+
+  describe.skipIf(onPglite)('on a pool that holds two connections (postgres.js)', () => {
+    /** Two connections open: postgres.js now hands consecutive statements to different sessions. */
+    const openTwoSessions = async (client: DatabaseClient): Promise<void> => {
+      await Promise.all([client.query('SELECT 1'), client.query('SELECT 1')]);
+      const first = await client.query('SELECT pg_backend_pid() AS pid');
+      const second = await client.query('SELECT pg_backend_pid() AS pid');
+      expect(first.rows[0].pid).not.toBe(second.rows[0].pid);
+    };
+
+    test('analyze() compares on one session: no "Could not verify" warning, the changed index planned, no mirror left behind', async () => {
+      const client = new PostgresClient(testConnectionConfig());
+      const { warnings, logger } = captureWarnings();
+      const db = new OneSessionDb(client, { logger });
+      try {
+        await seedUniqueEmail(client, db);
+        await openTwoSessions(client);
+        warnings.length = 0;
+
+        const plan = recreated(await db.getSchemaManager().analyze());
+
+        // `ix_email` changed (UNIQUE in the database, not in the model); `ix_ts` is only spelled differently
+        expect({ warnings, plan, leftBehind: await mirrorsLeftBehind(client, 2) }).toEqual({ warnings: [], plan: ['ix_email'], leftBehind: [] });
+      } finally {
+        await client.query(`DROP TABLE IF EXISTS ${TABLE} CASCADE`);
+        await db.dispose();
+      }
+    });
+
+    test('the managers after it — on the pool, then inside a transaction on either connection — compare again and agree', async () => {
+      const client = new PostgresClient(testConnectionConfig());
+      const { warnings, logger } = captureWarnings();
+      const db = new OneSessionDb(client, { logger });
+      try {
+        await seedUniqueEmail(client, db);
+        await openTwoSessions(client);
+        warnings.length = 0;
+
+        const plans: string[][] = [];
+        plans.push(recreated(await db.getSchemaManager().analyze()));
+        plans.push(recreated(await db.getSchemaManager().analyze()));
+        // two transactions in a row get the two connections
+        const sessions = new Set<number>();
+        for (let round = 0; round < 2; round++) {
+          plans.push(await db.transaction(async trx => {
+            sessions.add((await trx.query<{ pid: number }>('SELECT pg_backend_pid() AS pid'))[0].pid);
+
+            return recreated(await trx.getSchemaManager().analyze());
+          }));
+        }
+
+        expect(sessions.size).toBe(2);
+        expect({ warnings, plans, leftBehind: await mirrorsLeftBehind(client, 2) })
+          .toEqual({ warnings: [], plans: [['ix_email'], ['ix_email'], ['ix_email'], ['ix_email']], leftBehind: [] });
+      } finally {
+        await client.query(`DROP TABLE IF EXISTS ${TABLE} CASCADE`);
+        await db.dispose();
+      }
+    });
+
+  });
+
+  const clients: Array<{ driver: string; create: () => DatabaseClient; skip: boolean }> = [
+    { driver: 'the suite\'s driver', create: () => createFreshClient(), skip: false },
+    // postgres.js whatever the suite runs on: it ends a transaction in which a statement FAILED with ROLLBACK and that
+    // statement's error — also when the transaction went on from it — unless the statement ran in a savepoint scope
+    // of the driver's own.
+    { driver: 'postgres.js', create: () => new PostgresClient(testConnectionConfig()), skip: onPglite },
+  ];
+
+  for (const { driver, create, skip } of clients) {
+    describe.skipIf(skip)(`a comparison that fails (${driver})`, () => {
+      test('on the pool, an index that cannot be built is left alone with a warning — the changed one beside it is still found', async () => {
+        const client = create();
+        const { warnings, logger } = captureWarnings();
+        try {
+          const db = await seedUnbuildable(client, logger);
+
+          const plan = recreated(await db.getSchemaManager().analyze());
+
+          expect({ plan, leftBehind: await mirrorsLeftBehind(client, 2) }).toEqual({ plan: ['ix_email'], leftBehind: [] });
+          expect(warnings).toHaveLength(1);
+          expect(warnings[0]).toMatch(UNBUILDABLE);
+        } finally {
+          await client.query(`DROP TABLE IF EXISTS ${TABLE} CASCADE`);
+          await client.end();
+        }
+      });
+
+      test('inside the caller\'s transaction, an index that cannot be built costs neither the other candidates nor the transaction', async () => {
+        const client = create();
+        const { warnings, logger } = captureWarnings();
+        try {
+          const db = await seedUnbuildable(client, logger);
+
+          const seen = await db.transaction(async trx => {
+            const plan = recreated(await trx.getSchemaManager().analyze());
+            // the mirror is gone with the comparison: nothing of it stays in the caller's transaction
+            const mirrors = await trx.query<{ relname: string }>(MIRRORS);
+            await trx.query(`INSERT INTO ${TABLE} ("email", "hash", "username", "active") VALUES ('after', 'h', 'after', true)`);
+
+            return { plan, mirrors };
+          });
+
+          expect(seen).toEqual({ plan: ['ix_email'], mirrors: [] });
+          // …and the transaction committed what it did after the comparison
+          expect((await client.query(`SELECT "username" FROM ${TABLE}`)).rows).toEqual([{ username: 'after' }]);
+          expect(warnings).toHaveLength(1);
+          expect(warnings[0]).toMatch(UNBUILDABLE);
+        } finally {
+          await client.query(`DROP TABLE IF EXISTS ${TABLE} CASCADE`);
+          await client.end();
+        }
+      });
+
+      test('inside the caller\'s transaction, a mirror that cannot be created (a read-only transaction) leaves the indexes unchanged with a warning — the transaction goes on', async () => {
+        const client = create();
+        const { warnings, logger } = captureWarnings();
+        const db = new OneSessionDb(client, { logger });
+        try {
+          await seedUniqueEmail(client, db);
+          warnings.length = 0;
+
+          const seen = await db.transaction(async trx => {
+            await trx.query('SET TRANSACTION READ ONLY');
+            const plan = recreated(await trx.getSchemaManager().analyze());
+            const rows = await trx.query<{ n: number }>(`SELECT count(*)::int AS n FROM ${TABLE}`);
+
+            return { plan, rows };
+          });
+
+          expect(seen).toEqual({ plan: [], rows: [{ n: 0 }] });
+          expect(warnings).toHaveLength(1);
+          expect(warnings[0]).toMatch(/Could not verify index changes on "recreate_idx_users" \(cannot execute CREATE TABLE in a read-only transaction\); leaving indexes unchanged/);
+        } finally {
+          await client.query(`DROP TABLE IF EXISTS ${TABLE} CASCADE`);
+          await db.dispose();
+        }
+      });
+    });
+  }
 });

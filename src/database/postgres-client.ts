@@ -439,7 +439,15 @@ export class PostgresClient extends DatabaseClient {
 
         // Honor a per-statement `.withTimeout()` override inside the transaction.
         // `runTxStatement` scopes `SET LOCAL statement_timeout` to this statement.
-        return await runTxStatement(sql, sqlStr, params, options?.timeoutMs, this.defaultStatementTimeout, options?.prepare);
+        const run = (handle: Sql): Promise<QueryResult> =>
+          runTxStatement(handle, sqlStr, params, options?.timeoutMs, this.defaultStatementTimeout, options?.prepare);
+
+        // postgres.js ends a transaction with ROLLBACK and the statement's error once a statement sent through its
+        // handle FAILED — also when the callback went on from it with ROLLBACK TO SAVEPOINT and returned normally.
+        // A statement the caller recovers from (`recoverable`) goes through a savepoint scope of the driver's own
+        // instead: failing there, it fails that scope only, which rolls back to its savepoint. (The driver never
+        // releases that savepoint: it stays until the transaction ends, or rolls back past it.)
+        return options?.recoverable ? await sql.savepoint(run) : await run(sql);
       };
 
       try {

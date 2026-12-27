@@ -1441,26 +1441,29 @@ await db.getSchemaManager({ concurrentIndexes: true }).migrate();
 
 Before rebuilding, `migrate()` confirms the change with PostgreSQL itself: it builds the model's index on an empty
 temporary mirror table (`_lkg_idxchk_<pid>_<n>`, so the migrating role needs the TEMP privilege) and compares
-`pg_get_indexdef` of both. Of the 14 statements this migration sent for a one-table model (2 support statements, 5
-catalog reads, 5 for the confirmation, 2 for the rebuild), these are the confirmation and the rebuild (`52976` is the
+`pg_get_indexdef` of both. Of the 13 statements this migration sent for a one-table model (2 support statements, 5
+catalog reads, 4 for the confirmation, 2 for the rebuild), these are the confirmation and the rebuild (`12884` is the
 migrating process's id):
 
 ```sql
-CREATE TEMP TABLE "_lkg_idxchk_52976_1" (LIKE "users")
+CREATE TEMP TABLE "_lkg_idxchk_12884_1" (LIKE "users") ON COMMIT DROP
 
-CREATE INDEX "_lkg_idxchk_52976_1_ix0" ON "_lkg_idxchk_52976_1" (public.search_normalize("email") text_pattern_ops)
+SAVEPOINT lkg_idxchk_mirror
+
+CREATE INDEX "_lkg_idxchk_12884_1_ix0" ON "_lkg_idxchk_12884_1" (public.search_normalize("email") text_pattern_ops)
 
 SELECT pg_get_indexdef(to_regclass($1)::oid, 0, true) AS d
--- params: [ "_lkg_idxchk_52976_1_ix0" ]
-
-DROP INDEX IF EXISTS "_lkg_idxchk_52976_1_ix0"
-
-DROP TABLE IF EXISTS "_lkg_idxchk_52976_1"
+-- params: [ "_lkg_idxchk_12884_1_ix0" ]
 
 DROP INDEX CONCURRENTLY IF EXISTS "ix_users_email"
 
 CREATE INDEX CONCURRENTLY IF NOT EXISTS "ix_users_email" ON "users" (public.search_normalize("email") text_pattern_ops)
 ```
+
+The confirmation runs on one session (since 1.0.49), in a transaction of its own: `BEGIN` and `COMMIT` come from the
+driver (2 more round trips), and the mirror table goes with the `COMMIT`. Inside `db.transaction()` it runs in that
+transaction instead, in a savepoint it rolls back to:
+[Migrations](./migrations.md#preview-the-plan-without-changing-anything-analyze).
 
 - An index is recreated only when PostgreSQL confirms the definition changed. A definition that only LOOKS different
   (an expanded timestamp literal, re-parenthesised arithmetic, a hidden default operator class, the `::text` cast
