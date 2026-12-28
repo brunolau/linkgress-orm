@@ -126,7 +126,10 @@ async function canonicalDef(client: DatabaseClient, indexName: string): Promise<
   return result.rows[0].d;
 }
 
-/** A client that records every statement it runs (to see whether the reconcile needed its mirror table). */
+/**
+ * A client that records every statement it runs, in transactions too — the mirror comparison runs in one of its
+ * own (to see whether the reconcile needed its mirror table).
+ */
 function recording(client: DatabaseClient): { client: DatabaseClient; statements: string[] } {
   const statements: string[] = [];
   const proxy = new Proxy(client, {
@@ -136,6 +139,12 @@ function recording(client: DatabaseClient): { client: DatabaseClient; statements
           statements.push(sql);
           return (target as any).query(sql, params, options);
         };
+      }
+      if (prop === 'transaction') {
+        return (callback: (query: any) => Promise<unknown>) => (target as any).transaction((query: any) => callback((sql: string, params?: any[], options?: any) => {
+          statements.push(sql);
+          return query(sql, params, options);
+        }));
       }
       const value = Reflect.get(target, prop, receiver);
       return typeof value === 'function' ? value.bind(target) : value;

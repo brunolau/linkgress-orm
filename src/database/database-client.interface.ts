@@ -63,6 +63,19 @@ export interface QueryExecutionOptions {
    * statements (its default) — an instance created with `prepare: false` ignores this.
    */
   prepare?: boolean;
+
+  /**
+   * Inside a transaction: the caller recovers from a failure of this statement itself — it catches the error,
+   * rolls back to a savepoint it set and goes on — so the failure must not cost it the transaction.
+   *
+   * Only `PostgresClient` has to be told: postgres.js ends a transaction in which a statement FAILED with
+   * `ROLLBACK` and that statement's error, also when the callback went on from it with `ROLLBACK TO SAVEPOINT` and
+   * returned normally. It sends a statement marked this way in a savepoint scope of the driver's own (one more
+   * statement, `savepoint "s<n>"`), where a failure stays with the scope. `PgClient`, `BunClient` and `PGliteClient`
+   * hold a failed statement against nothing and ignore this, as does every client outside a transaction.
+   * @internal
+   */
+  recoverable?: boolean;
 }
 
 /**

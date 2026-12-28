@@ -2,7 +2,7 @@
 
 > **For agents:** Which API creates or changes the database schema from the model (`ensureCreated()`, `migrate()`, or migration files run by `MigrationRunner`), what SQL each one sends, and what each one never does.
 > **Use this page when:** creating tables for tests or a new database, applying model changes to an existing database, previewing a schema diff in CI, writing, running or reverting migration files, running SQL before or after schema work. **Look elsewhere when:** declaring tables, columns, keys, indexes, views, enums or sequences → [Schema configuration](./schema-configuration.md); giving each test its own database → [In-memory database](./in-memory-database.md)
-> **Key APIs:** `getSchemaManager()`, `ensureCreated()`, `migrate()`, `analyze()`, `ensureDeleted()`, `onMigrationStart`, `onMigrationComplete`, `MigrationRunner`, `MigrationScaffold`, `MigrationJournal`, `MigrationLoader`, `IndexRepairError` · **Round trips:** one per statement; `migrate()` and `analyze()` first read the catalog (9 statements for the two-table slice in sync: 1 table list + 4 per table, +1 per table that declares a CHECK); `ensureCreated()` and `migrate()` commit statement by statement, a migration file runs in one transaction
+> **Key APIs:** `getSchemaManager()`, `ensureCreated()`, `migrate()`, `analyze()`, `ensureDeleted()`, `onMigrationStart`, `onMigrationComplete`, `MigrationRunner`, `MigrationScaffold`, `MigrationJournal`, `MigrationLoader`, `IndexRepairError` · **Round trips:** one per statement; `migrate()` and `analyze()` first read the catalog (9 statements for the two-table slice in sync: 1 table list + 4 per table, +1 per table that declares a CHECK) and compare a same-named index that looks changed in a transaction of its own (+2: `BEGIN` / `COMMIT`); `ensureCreated()` and `migrate()` commit statement by statement, a migration file runs in one transaction
 
 ## Contents
 
@@ -30,7 +30,7 @@
 |---|---|---|---|
 | Tables for tests, local development or a new empty database | `db.getSchemaManager().ensureCreated()` | `CREATE … IF NOT EXISTS` per object, sent again on every call · 3 for the `users` / `posts` slice (2 tables, 1 index) | a database whose tables changed: it never adds or alters a column |
 | Apply additive model changes (development, CI, simple deploys) | `db.getSchemaManager().migrate()` | catalog reads (9 for the two-table slice in sync), then one `ALTER` / `CREATE` per change, each committed on its own | drops, renames, length changes (never planned); `serial()` keys (it drops their default) |
-| See what `migrate()` would do | `db.getSchemaManager().analyze()` | the same catalog reads, no schema change · 15 for the example change | calling `migrate()` right after it: `migrate()` reads everything again |
+| See what `migrate()` would do | `db.getSchemaManager().analyze()` | the same catalog reads, no schema change · 14 for the example change (+2: `BEGIN` / `COMMIT` around its index comparison) | calling `migrate()` right after it: `migrate()` reads everything again |
 | Reviewed, versioned production changes; drops, renames, backfills, `CONCURRENTLY` | migration files + `new MigrationRunner(db, config).up()` | 5 journal statements, then per file: its statements inside `BEGIN … COMMIT` + 1 journal `INSERT` | a database that has tables but no journal table: the files are recorded, not run |
 | A first draft of a migration file | `new MigrationScaffold(db, config).scaffold()` | the reads of `analyze()`; writes a `.ts` file | committing it unread: it misses a new table's foreign keys and indexes |
 | Undo the newest files | `runner.down(n)` | 4 journal statements, then per file: its `down()` + 1 journal `DELETE` | files the running build no longer contains |
@@ -221,7 +221,7 @@ entity.hasCheckConstraint('chk_posts_views', '"views" >= 0');                   
 await db.getSchemaManager().migrate();
 ```
 
-After 15 catalog reads (listed under [analyze()](#preview-the-plan-without-changing-anything-analyze)), it sends:
+After the 14 statements of its analysis (listed under [analyze()](#preview-the-plan-without-changing-anything-analyze); +2 for the `BEGIN` / `COMMIT` around the index comparison), it sends:
 
 ```sql
 ALTER TABLE "users" ADD COLUMN "age" integer
@@ -250,7 +250,7 @@ WHERE n.nspname = $1
 ALTER TABLE "posts" ADD CONSTRAINT "chk_posts_views" CHECK ("views" >= 0)
 ```
 
-24 statements = 24 round trips. A second `migrate()` sends the 10 catalog reads only (1 table list + 4 per table + 1 CHECK lookup for `posts`), logs `Database schema is already in sync with model` and does not fire `onMigrationComplete`.
+23 statements (+2 for that `BEGIN` / `COMMIT`) = 25 round trips. A second `migrate()` sends the 10 catalog reads only (1 table list + 4 per table + 1 CHECK lookup for `posts`), logs `Database schema is already in sync with model` and does not fire `onMigrationComplete`.
 
 The order `migrate()` runs operations in:
 
@@ -287,7 +287,7 @@ What each model change becomes:
 | new view | `create_view` | `CREATE VIEW` + `COMMENT ON VIEW`, after every table operation |
 | changed view definition, or any altered column | `drop_view` + `create_view` | `DROP VIEW IF EXISTS` first, `CREATE VIEW` + `COMMENT ON VIEW` last |
 
-> **Efficiency:** a same-named index whose definition looks changed is first built on an empty temporary copy of the table and compared with `pg_get_indexdef()` (5 statements for one index, 3 more for each further index of the same table), so an index PostgreSQL stores in another spelling is never rebuilt. A recreate is a blocking `DROP INDEX` + `CREATE INDEX` unless the index is `.concurrent()` or the manager runs with `concurrentIndexes: true`; on large tables use the concurrent form. A unique index a foreign key rests on is always rebuilt blocking.
+> **Efficiency:** a same-named index whose definition looks changed is first built on an empty temporary copy of the table and compared with `pg_get_indexdef()` (4 statements for one index, in a transaction of their own: +2 for `BEGIN` / `COMMIT`; 2 more for each further index of the same table), so an index PostgreSQL stores in another spelling is never rebuilt. A recreate is a blocking `DROP INDEX` + `CREATE INDEX` unless the index is `.concurrent()` or the manager runs with `concurrentIndexes: true`; on large tables use the concurrent form. A unique index a foreign key rests on is always rebuilt blocking.
 
 > **Pitfall:** PostgreSQL validates existing rows: `SET NOT NULL` fails while a row holds NULL, `ADD COLUMN … NOT NULL` without a default fails on a non-empty table, `TYPE … USING` fails for a value that does not convert, `ADD CONSTRAINT … CHECK` fails for a violating row. Backfill in a migration file first; the statements `migrate()` ran before the failure stay applied.
 
@@ -303,7 +303,7 @@ console.log(plan.map(op => op.type));
 // ['add_column', 'alter_column', 'add_column', 'alter_column', 'create_index', 'recreate_index', 'create_check_constraint']
 ```
 
-Result type: `MigrationOperation[]` ([reference](#migration-operations-reference)). For the change above it sent 15 statements:
+Result type: `MigrationOperation[]` ([reference](#migration-operations-reference)). For the change above it sent 14 statements (+2: `BEGIN` / `COMMIT` around the index comparison):
 
 | Read | Statements |
 |---|---|
@@ -322,17 +322,21 @@ Result type: `MigrationOperation[]` ([reference](#migration-operations-reference
 An index whose definition looks changed adds the comparison on a temporary copy of the table (here `ix_posts_query`):
 
 ```sql
-CREATE TEMP TABLE "_lkg_idxchk_49600_1" (LIKE "posts")
+CREATE TEMP TABLE "_lkg_idxchk_36760_1" (LIKE "posts") ON COMMIT DROP
 
-CREATE INDEX "_lkg_idxchk_49600_1_ix0" ON "_lkg_idxchk_49600_1" ("user_id", "published_at") INCLUDE ("views")
+SAVEPOINT lkg_idxchk_mirror
+
+CREATE INDEX "_lkg_idxchk_36760_1_ix0" ON "_lkg_idxchk_36760_1" ("user_id", "published_at") INCLUDE ("views")
 
 SELECT pg_get_indexdef(to_regclass($1)::oid, 0, true) AS d
--- params: [ "_lkg_idxchk_49600_1_ix0" ]
-
-DROP INDEX IF EXISTS "_lkg_idxchk_49600_1_ix0"
-
-DROP TABLE IF EXISTS "_lkg_idxchk_49600_1"
+-- params: [ "_lkg_idxchk_36760_1_ix0" ]
 ```
+
+The comparison runs on one session (since 1.0.49): a temporary table exists only in the session that created it, and a pooled client hands each statement to whichever connection is free.
+
+- **On the pool** the 4 statements run in a transaction of their own (`BEGIN` and `COMMIT` come from the driver); `ON COMMIT DROP` removes the copy with it. Each further index of the same table adds its `CREATE INDEX` and `SELECT`.
+- **Inside `db.transaction()`** (`tx.getSchemaManager()`) the comparison runs in that transaction, between `SAVEPOINT lkg_idxchk` and `ROLLBACK TO SAVEPOINT lkg_idxchk` + `RELEASE SAVEPOINT lkg_idxchk`: 7 statements for one index. The copy is gone when the comparison ends, and a comparison that fails does not cost the transaction. `PostgresClient` sends one more statement before the copy and before each index build (postgres.js's own `savepoint "s<n>"`): 9 for one index.
+- An index that cannot be built on the copy (a function or an operator class the database does not have) is left as it is, with a warning, and the comparison goes on from `SAVEPOINT lkg_idxchk_mirror` with the next index.
 
 A role without the TEMP privilege cannot run this comparison: the index is then left as it is, with a warning. Tables marked `isExternallyManaged()` that exist get no per-table reads.
 

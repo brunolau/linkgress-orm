@@ -1,5 +1,6 @@
 import type * as readline from 'readline';
 import { DatabaseClient } from '../database/database-client.interface';
+import type { QueryExecutionOptions, QueryResult } from '../database/database-client.interface';
 import { LogLevel } from '../entity/db-context';
 import { TableSchema, IndexMethod, IndexDefinition, ForeignKeyConstraint } from '../schema/table-builder';
 import { ColumnConfig } from '../schema/column-builder';
@@ -122,6 +123,24 @@ export type MigrationOperation =
 type IndexOperation = Extract<MigrationOperation, { type: 'create_index' | 'recreate_index' | 'repair_index' }>;
 type RepairIndexOperation = Extract<MigrationOperation, { type: 'repair_index' }>;
 
+/** A same-named index whose definition looks changed: the model's index, and the stored one as PostgreSQL prints it. */
+type IndexChangeCandidate = { modelIndex: IndexDefinition; dbDef: string; reason?: string };
+
+/** Sends a statement to ONE session: a transaction's query function, or the client of the caller's transaction. */
+type SessionQuery = (sql: string, params?: any[], options?: QueryExecutionOptions) => Promise<QueryResult>;
+
+/**
+ * Numbers the mirror tables of the changed-index comparison (`_lkg_idxchk_<pid>_<n>`) across every schema manager of
+ * the process: a name belongs to ONE comparison, whichever manager runs it.
+ */
+let indexCheckSeq = 0;
+
+/** Inside the caller's transaction, the savepoint a comparison is rolled back to when it is over: set before its mirror. */
+const INDEX_CHECK_SAVEPOINT = 'lkg_idxchk';
+
+/** The savepoint a comparison goes on from when an index cannot be built: its mirror exists, with no index on it. */
+const INDEX_CHECK_MIRROR_SAVEPOINT = 'lkg_idxchk_mirror';
+
 /** One INVALID index `migrate()` could not repair, as an {@link IndexRepairError} lists it. */
 export interface IndexRepairFailure {
   /** The model index that could not be repaired. */
@@ -212,8 +231,6 @@ export class DbSchemaManager {
   private databaseSettings: Map<string, string>;
   /** Model-managed views (`model.view()`), in declaration order — never in `schemaRegistry`. */
   private views: ViewSqlSpec[];
-  /** Monotonic counter for unique temp object names during index confirmation. */
-  private indexCheckSeq = 0;
   private rl: readline.Interface | null = null;
 
   constructor(
@@ -1336,7 +1353,7 @@ $$`;
         // Find indexes to create, and collect same-named indexes whose
         // definition LOOKS changed (fast string comparison) as candidates for an
         // authoritative confirmation pass below.
-        const recreateCandidates: Array<{ modelIndex: IndexDefinition; dbDef: string; reason?: string }> = [];
+        const recreateCandidates: IndexChangeCandidate[] = [];
         for (const modelIndex of modelIndexes) {
           const dbIndex = existingIndexes.find(d => d.index_name === modelIndex.name);
           if (!dbIndex) {
@@ -2629,6 +2646,14 @@ $$`;
    * spelled (timestamp-literal expansion, re-parenthesization, `IN`→`ANY`, casts,
    * …). This is what makes a needless recreate impossible.
    *
+   * One comparison runs on ONE session — a TEMP table lives in the session that created it, and a pool hands each
+   * statement to whichever connection is free:
+   * - on a pool, in a transaction of its own, which pins a connection on every driver (and through a
+   *   transaction-mode pooler); the mirror is `ON COMMIT DROP`, so it ends with that transaction;
+   * - inside the caller's transaction — that session already — between a savepoint and the rollback to it: the
+   *   mirror is gone at once, and a comparison that fails does not cost the caller its transaction (PostgreSQL
+   *   refuses every statement after a failed one until the transaction rolls back, to a savepoint or as a whole).
+   *
    * Defensive by construction: if the mirror table or any rebuild can't be made
    * (e.g. a read-only session, missing `search_normalize` support, lacking TEMP
    * privilege), that candidate is treated as **unchanged** and left alone, so the
@@ -2636,56 +2661,92 @@ $$`;
    */
   private async confirmIndexChanges(
     qualifiedTable: string,
-    candidates: Array<{ modelIndex: IndexDefinition; dbDef: string; reason?: string }>
-  ): Promise<Array<{ modelIndex: IndexDefinition; dbDef: string; reason?: string }>> {
-    const confirmed: Array<{ modelIndex: IndexDefinition; dbDef: string; reason?: string }> = [];
-    const seq = ++this.indexCheckSeq;
-    const tmpTable = `_lkg_idxchk_${process.pid}_${seq}`;
-    let tableCreated = false;
+    candidates: IndexChangeCandidate[]
+  ): Promise<IndexChangeCandidate[]> {
+    // What the comparison found. It only reads, so its answers stand however the transaction it ran in ends.
+    const found: { confirmed?: IndexChangeCandidate[] } = {};
 
     try {
-      await this.client.query(`CREATE TEMP TABLE "${tmpTable}" (LIKE ${qualifiedTable})`);
-      tableCreated = true;
+      if (this.client.isInTransaction()) {
+        const query: SessionQuery = (sql, params, options) => this.client.query(sql, params, options);
 
-      for (let i = 0; i < candidates.length; i++) {
-        const cand = candidates[i];
-        const tmpIndexName = `${tmpTable}_ix${i}`;
+        await query(`SAVEPOINT ${INDEX_CHECK_SAVEPOINT}`);
         try {
-          const createSql = buildCreateIndexStatement(
-            { ...cand.modelIndex, name: tmpIndexName },
-            `"${tmpTable}"`,
-            { concurrent: false, ifNotExists: false }
-          );
-          await this.client.query(createSql);
-
-          const defResult = await this.client.query(
-            `SELECT pg_get_indexdef(to_regclass($1)::oid, 0, true) AS d`,
-            [tmpIndexName]
-          );
-          const modelCanonical: string | undefined = defResult.rows[0]?.d;
-          await this.client.query(`DROP INDEX IF EXISTS "${tmpIndexName}"`);
-
-          if (!modelCanonical) {
-            this.logger(`  ⓘ Could not verify index "${cand.modelIndex.name}"; leaving unchanged.\n`, 'warn');
-            continue;
-          }
-          if (!canonicalDefsEquivalent(modelCanonical, cand.dbDef)) {
-            confirmed.push(cand); // PostgreSQL confirms the definitions differ.
-          }
-          // Equivalent canonical forms → the difference was only cosmetic; skip.
-        } catch (err: any) {
-          // Could not rebuild this one (e.g. missing function) — leave it alone.
-          this.logger(`  ⓘ Could not verify index "${cand.modelIndex.name}" (${err?.message ?? err}); leaving unchanged to avoid a needless rebuild.\n`, 'warn');
+          // `recoverable`: a statement that fails here is recovered from, and the transaction is not this method's
+          found.confirmed = await this.compareOnMirror(query, qualifiedTable, candidates, { recoverable: true });
+        } finally {
+          await query(`ROLLBACK TO SAVEPOINT ${INDEX_CHECK_SAVEPOINT}`);
+          await query(`RELEASE SAVEPOINT ${INDEX_CHECK_SAVEPOINT}`);
         }
+      } else {
+        // Its own transaction, so nothing is marked `recoverable`: postgres.js ends it with ROLLBACK and the error of
+        // an index that could not be built, although the comparison went on from it — `found` holds the answers.
+        await this.client.transaction(async query => {
+          found.confirmed = await this.compareOnMirror(query, qualifiedTable, candidates);
+        });
       }
     } catch (err: any) {
-      // Could not create the mirror table — conservatively leave every candidate
-      // untouched rather than risk recreating an unchanged index.
-      this.logger(`  ⓘ Could not verify index changes on ${qualifiedTable} (${err?.message ?? err}); leaving indexes unchanged.\n`, 'warn');
-      return [];
-    } finally {
-      if (tableCreated) {
-        try { await this.client.query(`DROP TABLE IF EXISTS "${tmpTable}"`); } catch { /* best effort */ }
+      if (!found.confirmed) {
+        // Could not create the mirror table — conservatively leave every candidate
+        // untouched rather than risk recreating an unchanged index.
+        this.logger(`  ⓘ Could not verify index changes on ${qualifiedTable} (${err?.message ?? err}); leaving indexes unchanged.\n`, 'warn');
+        return [];
+      }
+    }
+
+    return found.confirmed ?? [];
+  }
+
+  /**
+   * The comparison itself, on the ONE session `query` sends to, inside a transaction: create the mirror, build each
+   * candidate's index on it, and compare PostgreSQL's canonical form of it with the stored one. The mirror and the
+   * indexes on it go with what the comparison ran in: its transaction's end, or the rollback to a savepoint set
+   * before it. `mayFail`: the options of the statements that may fail — the mirror's creation, each index build.
+   */
+  private async compareOnMirror(
+    query: SessionQuery,
+    qualifiedTable: string,
+    candidates: IndexChangeCandidate[],
+    mayFail?: QueryExecutionOptions
+  ): Promise<IndexChangeCandidate[]> {
+    const confirmed: IndexChangeCandidate[] = [];
+    // Named per comparison, not per manager: no two comparisons of a process build the same name.
+    const tmpTable = `_lkg_idxchk_${process.pid}_${++indexCheckSeq}`;
+
+    await query(`CREATE TEMP TABLE "${tmpTable}" (LIKE ${qualifiedTable}) ON COMMIT DROP`, undefined, mayFail);
+    // Where the comparison goes on from when an index cannot be built: the transaction refuses every statement
+    // after a failed one until it rolls back.
+    await query(`SAVEPOINT ${INDEX_CHECK_MIRROR_SAVEPOINT}`);
+
+    for (let i = 0; i < candidates.length; i++) {
+      const cand = candidates[i];
+      const tmpIndexName = `${tmpTable}_ix${i}`;
+      try {
+        const createSql = buildCreateIndexStatement(
+          { ...cand.modelIndex, name: tmpIndexName },
+          `"${tmpTable}"`,
+          { concurrent: false, ifNotExists: false }
+        );
+        await query(createSql, undefined, mayFail);
+
+        const defResult = await query(
+          `SELECT pg_get_indexdef(to_regclass($1)::oid, 0, true) AS d`,
+          [tmpIndexName]
+        );
+        const modelCanonical: string | undefined = defResult.rows[0]?.d;
+
+        if (!modelCanonical) {
+          this.logger(`  ⓘ Could not verify index "${cand.modelIndex.name}"; leaving unchanged.\n`, 'warn');
+          continue;
+        }
+        if (!canonicalDefsEquivalent(modelCanonical, cand.dbDef)) {
+          confirmed.push(cand); // PostgreSQL confirms the definitions differ.
+        }
+        // Equivalent canonical forms → the difference was only cosmetic; skip.
+      } catch (err: any) {
+        // Could not rebuild this one (e.g. missing function) — leave it alone.
+        this.logger(`  ⓘ Could not verify index "${cand.modelIndex.name}" (${err?.message ?? err}); leaving unchanged to avoid a needless rebuild.\n`, 'warn');
+        await query(`ROLLBACK TO SAVEPOINT ${INDEX_CHECK_MIRROR_SAVEPOINT}`);
       }
     }
 
