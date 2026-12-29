@@ -41,12 +41,14 @@
 - **Migrations** - `migrate()` applies the model diff; file-based migrations with journal tracking, up/down support, and scaffolding
 - **Model-Managed Views** - Declare a database view with `model.view()` — as SQL, or as a typed linkgress query; migrate creates it and re-creates it on change, and it is read-only in queries
 - **Multiple Clients** - Works with the `pg` and `postgres` npm packages, Bun's built-in SQL, and PGlite (PostgreSQL in WASM, in-process — no server); a bundled in-memory PostgreSQL-compatible database for tests
+- **Ready for Bun AOT** - The package comes with everything Bun's ahead-of-time compiler needs: `bun compile` picks up the typed source it ships and turns it into machine code together with your program, with nothing to configure and no separate build step ([details](#compile-ahead-of-time-with-bun))
 
 ## Table of Contents
 
 - [Built for agents](#built-for-agents)
 - [Features](#features)
 - [Quick Start](#quick-start)
+- [Compile Ahead of Time with Bun](#compile-ahead-of-time-with-bun)
 - [Documentation](#documentation)
 - [Requirements](#requirements)
 - [Contributing](#contributing)
@@ -230,6 +232,25 @@ FROM (
 Next: [Getting Started](./docs/getting-started.md) walks through these steps with every statement shown, and
 [Choosing the Right Query](./docs/choosing-the-right-query.md) maps each data need to the call with the fewest statements.
 
+## Compile Ahead of Time with Bun
+
+linkgress-orm comes ready for the ahead-of-time (AOT) compiler of Bun 1.5. Compile your program, and linkgress is
+compiled to machine code with it:
+
+```bash
+bun compile ./app.ts     # one executable: runs without Bun, node_modules or the sources
+```
+
+- **Nothing to set up.** The package ships its TypeScript source beside the JavaScript build and points Bun's compiler to
+  it, so linkgress is compiled with its types and with the options it needs. You never build linkgress yourself.
+- **Nothing changes elsewhere.** Node.js, `bun run`, bundlers and TypeScript load the same JavaScript build as before.
+- **What it brings.** In our measurement a compiled program had its first query done 9 ms after it started, instead of
+  134 ms, and used a third of the memory. Once a program is warm, queries take about as long either way.
+
+An npm package cannot hold the machine code itself: Bun compiles a whole program at once, for one platform. What works in
+an executable, and the few things that need a flag (PGlite, migration files):
+[Compile ahead of time with Bun](./docs/installation.md#compile-ahead-of-time-with-bun-bun-compile).
+
 ## Documentation
 
 The docs are written for AI coding agents first and read just as well by people. Each page answers one kind of
@@ -240,7 +261,7 @@ task; where an example sends SQL, the page shows the statements and counts the r
 - **[Choosing the Right Query](./docs/choosing-the-right-query.md)** - The call that reads or writes a data need in the fewest statements: golden rules, decision tables, recipes with captured SQL
 - **[API Index](./docs/api-index.md)** - Every export and builder method, one line each, and which object has which method
 - **[Getting Started Guide](./docs/getting-started.md)** - From `npm install` to typed queries, every statement shown
-- **[Installation](./docs/installation.md)** - Packages per driver and runtime, a verified install program, TypeScript settings, setup errors
+- **[Installation](./docs/installation.md)** - Packages per driver and runtime, a verified install program, compiling ahead of time with Bun, TypeScript settings, setup errors
 - **[Example Model and Seed Data](./docs/example-model.md)** - The `AppDatabase` every example queries: tables, columns, relations, indexes and seed rows
 
 ### Reading Data
@@ -272,7 +293,7 @@ task; where an example sends SQL, the page shows the statements and counts the r
 
 ## Requirements
 
-- Node.js 16+ (or Bun)
+- Node.js 16+ (or Bun; compiling ahead of time needs Bun 1.5+)
 - TypeScript 5.0+
 - PostgreSQL 12+ (a few features need a newer server and say so in the guides, for example `mergeBulk()`: 15+, `.returning((row, old) => …)`: 18)
 

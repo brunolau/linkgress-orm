@@ -25,6 +25,12 @@ const CONNECTION_STRING =
 /** Unique per-run scratch table so concurrent/aborted runs never collide. */
 const PROBE_TABLE = `bun_client_probe_${process.pid}`;
 
+/**
+ * Bun 1.4.4 reworked its SQL client: in the default (prepared) mode it binds a JS array to a native array
+ * parameter and reads an array of several dimensions or with a NULL element. Up to Bun 1.4.3 all three failed.
+ */
+const BUN_HANDLES_NATIVE_ARRAYS = Bun.semver.satisfies(Bun.version, '>=1.4.4');
+
 describe('BunClient construction', () => {
   test('constructs from a config object and executes a query', async () => {
     // Proves the constructor resolves Bun's SQL under the Bun runtime.
@@ -201,27 +207,29 @@ describe('BunClient query contract', () => {
     expect(result.rows[0].t).toBe('string');
   });
 
-  test('KNOWN DIVERGENCE: JS array param bound to a native array column fails', async () => {
-    // Bun.SQL serializes JS arrays as JSON. That is correct for jsonb targets
-    // (covered below) but the server rejects it for native array columns
-    // ("insufficient data left in message", 08P01). postgres.js handles this
-    // via Describe-informed per-OID serialization, which Bun.SQL lacks.
-    // The client cannot tell the two targets apart, so a raw array stays as it is
-    // here; linkgress binds a native array COLUMN (`integer('ids').array()`) as a
-    // PG array literal instead, which every driver accepts (see
-    // array-column-binding.test.ts).
+  test('KNOWN DIVERGENCE: a JS array param bound to a native array column fails before Bun 1.4.4', async () => {
+    // Up to Bun 1.4.3 Bun.SQL serialized every JS array as JSON. That is correct for
+    // jsonb targets (covered below) but the server rejects it for native array columns
+    // ("insufficient data left in message", 08P01). Bun 1.4.4 serializes it for the type
+    // the server describes, as postgres.js does. linkgress binds a native array COLUMN
+    // (`integer('ids').array()`) as a PG array literal, which every driver and every
+    // Bun accepts (see array-column-binding.test.ts).
     await client.query(`CREATE TABLE IF NOT EXISTS ${PROBE_TABLE}_arr (nums int[])`);
 
     try {
-      let failed = false;
+      let stored = 'refused';
 
       try {
-        await client.query(`INSERT INTO ${PROBE_TABLE}_arr (nums) VALUES ($1)`, [[1, 2, 3]]);
+        const result = await client.query(
+          `INSERT INTO ${PROBE_TABLE}_arr (nums) VALUES ($1) RETURNING CAST(nums AS text) AS nums`,
+          [[1, 2, 3]]
+        );
+        stored = result.rows[0].nums;
       } catch {
-        failed = true;
+        // stays 'refused'
       }
 
-      expect(failed).toBe(true);
+      expect(stored).toBe(BUN_HANDLES_NATIVE_ARRAYS ? '{1,2,3}' : 'refused');
     } finally {
       await client.query(`DROP TABLE IF EXISTS ${PROBE_TABLE}_arr`);
     }
@@ -354,23 +362,22 @@ describe.each([
     expect(Array.isArray(row.bytes)).toBe(false);
   });
 
-  test('KNOWN DIVERGENCE: a multidimensional array result cannot be decoded through the binary protocol', async () => {
-    // Bun fails the read ("ERR_POSTGRES_MULTIDIMENSIONAL_ARRAY_NOT_SUPPORTED_YET"); text mode decodes it.
-    // Writing one works in both (a PG array literal); read it back as text, or use prepare: false.
-    let result: unknown;
-    let failed = false;
+  test.each([
+    ['several dimensions', '{{1,2},{3,4}}', [[1, 2], [3, 4]]],
+    ['a NULL element', '{1,NULL}', [1, null]],
+  ])('KNOWN DIVERGENCE: an array result with %s cannot be decoded through the binary protocol before Bun 1.4.4', async (_what, literal, value) => {
+    // Up to Bun 1.4.3 Bun fails the read ("ERR_POSTGRES_MULTIDIMENSIONAL_ARRAY_NOT_SUPPORTED_YET",
+    // "ERR_POSTGRES_NULLS_IN_ARRAY_NOT_SUPPORTED_YET"); text mode decodes it. Writing one works in both (a PG
+    // array literal); read it back as text, or use prepare: false.
+    let result: unknown = 'unreadable';
 
     try {
-      result = (await client.query('SELECT CAST(\'{{1,2},{3,4}}\' AS int4[]) AS v WHERE CAST($1 AS integer) = 1', [1])).rows[0].v;
+      result = await one(`SELECT CAST('${literal}' AS int4[]) AS v WHERE CAST($1 AS integer) = 1`, [1]);
     } catch {
-      failed = true;
+      // stays 'unreadable'
     }
 
-    if (prepare) {
-      expect(failed).toBe(true);
-    } else {
-      expect(result).toEqual([[1, 2], [3, 4]]);
-    }
+    expect(result).toEqual(prepare && !BUN_HANDLES_NATIVE_ARRAYS ? 'unreadable' : value);
   });
 
   test('a numeric zero read back through the binary protocol loses its scale exactly when the client says so', async () => {

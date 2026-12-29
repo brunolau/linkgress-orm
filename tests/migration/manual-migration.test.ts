@@ -285,6 +285,16 @@ describe('Manual Migration System', () => {
       expect(typeof loaded.migration.down).toBe('function');
     });
 
+    it('should load a rewritten migration file again', async () => {
+      createTestMigration('20251202-120000.ts', 'SELECT 1', 'SELECT 1');
+      const first = await loader.loadMigration('20251202-120000.ts');
+      createTestMigration('20251202-120000.ts', 'SELECT 2', 'SELECT 2');
+      const second = await loader.loadMigration('20251202-120000.ts');
+
+      expect(String(first.migration.up)).toContain('SELECT 1');
+      expect(String(second.migration.up)).toContain('SELECT 2');
+    });
+
     it('should throw for non-ts file', async () => {
       fs.mkdirSync(TEST_MIGRATIONS_DIR, { recursive: true });
       fs.writeFileSync(path.join(TEST_MIGRATIONS_DIR, 'migration.js'), '');

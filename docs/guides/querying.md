@@ -3559,9 +3559,9 @@ FROM "users"
 Native array columns: `arrayOverlaps(col, list)` (`&&`), `arrayContainsAll(col, list)` (`@>`) and
 `arrayContainedBy(col, list)` (`<@`) bind the JS list as ONE typed array literal, which works on every driver;
 `arrayContains(col, v)` renders `(v = ANY(col))` and `arrayLength(col)` renders `cardinality(col)` (`0` for an
-empty array). A raw `` sql`${p.tags} && ${tags}` `` with a bare JS array fails on Bun, and `array_length(x, 1)`
-is NULL for an empty array. The example model has no array column; with a
-`posts.tags` column declared `text('tags').array()`:
+empty array). A raw `` sql`${p.tags} && ${tags}` `` with a bare JS array fails on Bun before 1.4.4, and on every
+Bun with `prepare: false`; `array_length(x, 1)` is NULL for an empty array. The example model has no array
+column; with a `posts.tags` column declared `text('tags').array()`:
 
 ```ts
 import { arrayLength, arrayOverlaps } from 'linkgress-orm';
@@ -3637,8 +3637,8 @@ UPDATE users SET age = age + $1 WHERE id = $2
 ```
 
 Bind a list with an explicit cast — `${cast(ids, 'int[]')}` renders `CAST($1 AS int[])` with the array
-literal `'{1,3}'`, which every driver binds (a bare JS array fails on Bun). Bind a JSON document with
-`castAsJsonb(doc)`:
+literal `'{1,3}'`, which every driver binds (a bare JS array fails on Bun before 1.4.4, and on every Bun with
+`prepare: false`). Bind a JSON document with `castAsJsonb(doc)`:
 
 ```ts
 import { cast } from 'linkgress-orm';

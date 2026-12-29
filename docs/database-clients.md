@@ -312,7 +312,7 @@ const overSql = new BunClient(new Bun.SQL('postgres://postgres:password@localhos
 |---|---|---|
 | `supportsBinaryArrayResults()` | `false`: collections aggregate with `json_agg` instead of `array_agg`, and a projected `agg.arrayAgg()` or `g.arrayAgg()` (since 1.0.31) travels as JSON too ([SQL Expression Helpers](./guides/sql-expressions.md#aggregate-inside-an-expression-agg)) | `true`: `array_agg` kept |
 | Scaled numeric zero (`0.0000::numeric(20,4)`) | `"0.0000"` from Bun 1.4.3; up to Bun 1.4.2 read as `"0"`, restored for columns declared with a scale | `"0.0000"` |
-| Multidimensional array result | fails: `ERR_POSTGRES_MULTIDIMENSIONAL_ARRAY_NOT_SUPPORTED_YET` (read it as text, or use `prepare: false`) | `[[1, 2], [3, 4]]` |
+| Multidimensional array result, or an array with a NULL element | `[[1, 2], [3, 4]]`, `[1, null]` from Bun 1.4.4; up to Bun 1.4.3 fails: `ERR_POSTGRES_MULTIDIMENSIONAL_ARRAY_NOT_SUPPORTED_YET`, `ERR_POSTGRES_NULLS_IN_ARRAY_NOT_SUPPORTED_YET` (read it as text, or use `prepare: false`) | `[[1, 2], [3, 4]]`, `[1, null]` |
 | Cost | – | a re-parse per query (about 0.05 ms, per the client's source) |
 
 A pre-built `Bun.SQL` instance is treated as the default mode (the client cannot see its `prepare`
@@ -328,12 +328,13 @@ setting); pass options to get text mode.
 - With `prepare: false`, a plain object or array is sent as its JSON text (Bun would send
   `"[object Object]"`); bytes (`Uint8Array`, `Buffer`) and classes with their own `toString()` are left
   to Bun.
-- A JS array cannot be bound to a native array parameter in either mode: `SELECT $1::int[]` with
-  `[[1, 2, 3]]` failed with `08P01 insufficient data left in message` (prepared) and, since
-  `prepare: false` sends the array as JSON text, `22P02 malformed array literal: "[1,2,3]"`.
-  linkgress binds a native array column (`integer('ids').array()`) and `cast(values, 'int[]')` as a
-  PostgreSQL array literal, which works; a raw JS array passed to raw SQL for an array parameter still
-  fails: pass `cast(values, 'int[]')`. A JS array bound to `jsonb` is JSON, as with the other drivers.
+- A JS array bound to a native array parameter (`SELECT $1::int[]` with `[[1, 2, 3]]`) works in the
+  default mode from Bun 1.4.4. Up to Bun 1.4.3 it failed with `08P01 insufficient data left in message`,
+  and with `prepare: false`, which sends the array as JSON text, it fails on every Bun:
+  `22P02 malformed array literal: "[1,2,3]"`. linkgress binds a native array column
+  (`integer('ids').array()`) and `cast(values, 'int[]')` as a PostgreSQL array literal, which works in
+  both modes of every Bun: in raw SQL pass `cast(values, 'int[]')` too. A JS array bound to `jsonb` is
+  JSON, as with the other drivers.
 
 **Results.**
 

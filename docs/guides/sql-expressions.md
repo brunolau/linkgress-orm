@@ -321,7 +321,7 @@ WHERE CAST(("users"."metadata"->>'score') AS integer) > $1
   JSON text binds as `text` and the cast parses it (`CAST(CAST($1 AS text) AS jsonb)`), the same on every driver; a
   parameter typed `jsonb` would be JSON-encoded once more by postgres.js and stored as a JSON string.
 - A JS array cast to an array type binds as its array literal (`'{1,2,3}'`), which every driver accepts; Bun's SQL
-  client cannot bind a JS array to an array parameter.
+  client binds a JS array to an array parameter only from Bun 1.4.4, and never with `prepare: false`.
 - `CAST(x AS t)` is the same expression tree as `x::t`, so it matches expression indexes written either way.
 - `.cast()` and the `castAs*` methods keep the fragment's alias and drop its mapper (it described the value before the
   cast).

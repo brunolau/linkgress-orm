@@ -18,6 +18,7 @@ table row links for every option, the [API Index](./api-index.md) to confirm a m
 |---|---|
 | set up linkgress-orm: install, entities, a context, the schema, the first queries | [Getting Started](./getting-started.md) |
 | install the right driver package, or fix a setup error | [Installation](./installation.md) |
+| compile a program into one executable with Bun (AOT) | [Installation](./installation.md#compile-ahead-of-time-with-bun-bun-compile) |
 | pick the call that reads or writes a data need in the fewest statements | [Choosing the Right Query](./choosing-the-right-query.md) |
 | check a method's exact name and signature, or which object has it | [API Index](./api-index.md#which-object-has-which-method) |
 | look up a table, column, relation or seed row of the docs' example model | [Example Model and Seed Data](./example-model.md) |
@@ -53,7 +54,7 @@ table row links for every option, the [API Index](./api-index.md) to confirm a m
 - [Choosing the Right Query](./choosing-the-right-query.md) — golden rules, reading and writing decision tables and recipes: the call with the fewest statements for each data need, its SQL, and the alternative it replaces.
 - [API Index](./api-index.md) — every export and builder method, one line each: abridged signature, guide link, `since` version; which object has which method; `QueryOptions` defaults; error messages.
 - [Getting Started](./getting-started.md) — from `npm install` to typed queries on a `User` / `Post` model, every statement shown.
-- [Installation](./installation.md) — packages per driver and runtime, a verified install program, library peer dependencies, TypeScript settings, setup errors.
+- [Installation](./installation.md) — packages per driver and runtime, a verified install program, compiling ahead of time with Bun, library peer dependencies, TypeScript settings, setup errors.
 - [Example Model and Seed Data](./example-model.md) — the `AppDatabase` every example queries: tables, columns, relations, indexes, seed rows, and how to rebuild it.
 
 ## Reading data

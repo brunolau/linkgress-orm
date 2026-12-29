@@ -1,12 +1,61 @@
 {
 	"name": "linkgress-orm",
-	"version": "1.0.49",
+	"version": "1.0.50",
 	"description": "The ORM built for agents: an AI-first, type-safe PostgreSQL ORM for TypeScript with LINQ-style queries and automatic type inference",
 	"main": "dist/index.js",
 	"module": "dist/index.js",
 	"types": "dist/index.d.ts",
+	"exports": {
+		".": {
+			"aot": "./src/index.ts",
+			"types": "./dist/index.d.ts",
+			"default": "./dist/index.js"
+		},
+		"./dist": {
+			"aot": "./src/index.ts",
+			"types": "./dist/index.d.ts",
+			"default": "./dist/index.js"
+		},
+		"./dist/database": {
+			"aot": "./src/database/index.ts",
+			"types": "./dist/database/index.d.ts",
+			"default": "./dist/database/index.js"
+		},
+		"./dist/memory": {
+			"aot": "./src/memory/index.ts",
+			"types": "./dist/memory/index.d.ts",
+			"default": "./dist/memory/index.js"
+		},
+		"./dist/memory/thread": {
+			"aot": "./src/memory/thread/index.ts",
+			"types": "./dist/memory/thread/index.d.ts",
+			"default": "./dist/memory/thread/index.js"
+		},
+		"./dist/*.d.ts": "./dist/*.d.ts",
+		"./dist/*.map": "./dist/*.map",
+		"./dist/*.js": {
+			"aot": "./src/*.ts",
+			"types": "./dist/*.d.ts",
+			"default": "./dist/*.js"
+		},
+		"./dist/*": {
+			"aot": "./src/*.ts",
+			"types": "./dist/*.d.ts",
+			"default": "./dist/*.js"
+		},
+		"./docs/*": "./docs/*",
+		"./llms.txt": "./llms.txt",
+		"./README.md": "./README.md",
+		"./LICENSE": "./LICENSE",
+		"./package.json": "./package.json"
+	},
+	"compilerOptions": {
+		"strict": true,
+		"useDefineForClassFields": false
+	},
 	"files": [
 		"dist",
+		"src",
 		"docs",
 		"llms.txt",
 		"README.md",

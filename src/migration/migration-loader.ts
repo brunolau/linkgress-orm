@@ -9,6 +9,13 @@ import { Migration, LoadedMigration } from './migration.interface';
 const TIMESTAMP_PATTERN = /^(\d{8}-\d{6})\.ts$/;
 
 /**
+ * `require.cache`, under a name put together at runtime so that Bun's compiler does not see the deletion below. A
+ * literal one makes `bun test --aot` expect every module of the run to load twice, and a test file's own imports then
+ * miss the `aot` entry of package.json: the test gets `dist/`, the program the source, two copies of this package.
+ */
+const REQUIRE_CACHE = ['ca', 'che'].join('');
+
+/**
  * Loads migration files from the filesystem.
  *
  * Migration files must:
@@ -87,7 +94,7 @@ export class MigrationLoader {
     }
 
     // Clear require cache to ensure fresh load (useful during development)
-    delete require.cache[require.resolve(filePath)];
+    delete (require as any)[REQUIRE_CACHE][require.resolve(filePath)];
 
     // Dynamically require the migration file
     // This works with ts-node/tsx at runtime
