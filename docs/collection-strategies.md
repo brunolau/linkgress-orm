@@ -896,7 +896,7 @@ Then:
 2. Filter the root query before collections multiply the work: `lateral` does one probe per returned parent.
 3. Limit what you load: `limit()` per collection, `count()` / `exists()` instead of a list you only measure.
 4. Read the plans with `EXPLAIN (ANALYZE, BUFFERS)` on the logged statement (`logQueries: true` prints it).
-5. Building a navigation- and collection-heavy query costs CPU in Node; `MockRowCache.setEnabled(true)` turns on the build caches (it also gates `NavigationPathCache` and the `LateralSqlCache` of the lateral strategy); the SQL does not change. See [Configuration](./guides/configuration.md).
+5. Building a navigation- and collection-heavy query costs CPU in your process. `StatementCache.setEnabled(true)` (since 1.0.50) keeps the SQL of a query that comes again with other values, `MockRowCache.setEnabled(true)` turns on the build caches (it also gates `NavigationPathCache` and the `LateralSqlCache` of the lateral strategy); the SQL does not change. See [Configuration](./guides/configuration.md#build-the-sql-of-a-query-once-statementcache).
 
 ## Reference: options, types and exports
 

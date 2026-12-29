@@ -39,7 +39,7 @@ const db = new AppDatabase(client);
   - [Compute statistics per key: `groupBy()` and `having()`](#compute-statistics-per-key-groupby-and-having)
   - [Read a page and its total in one statement](#read-a-page-and-its-total-in-one-statement)
   - [Read several independent results in one round trip: `QueryBatch`](#read-several-independent-results-in-one-round-trip-querybatch)
-  - [Run one query shape many times: pick the tool by client](#run-one-query-shape-many-times-pick-the-tool-by-client)
+  - [Run one query shape many times: pick the tool](#run-one-query-shape-many-times-pick-the-tool)
   - [Filter by rows of another table: `exists()` and `inSubquery()`](#filter-by-rows-of-another-table-exists-and-insubquery)
   - [Match a list of values: `inArrayOpt()` and `eqAny()`](#match-a-list-of-values-inarrayopt-and-eqany)
   - [Keep the top N rows per parent or per group](#keep-the-top-n-rows-per-parent-or-per-group)
@@ -192,8 +192,8 @@ section with every option of the call.
 | [Several independent reads (a screen, an endpoint)](./guides/batching-and-prepared-queries.md#read-several-independent-results-in-one-round-trip-querybatch) | `QueryBatch` | one `UNION ALL` of per-read JSON envelopes · 1 for any number of reads | sequential `await`s (N); `Promise.all` (N statements on up to N pooled connections); `FutureQueryRunner.runAsync()`, which is 1 round trip only for parameter-free futures on `PostgresClient` / `BunClient` / `PGliteClient` outside a transaction |
 | [A union's count or first row next to other reads](./guides/batching-and-prepared-queries.md#count-a-union-or-read-its-first-row-in-a-batch) | `batch.addCount(union, id)` / `batch.addFirstOrDefault(union.orderBy(…), id)` (since 1.0.31; [recipe](#read-several-independent-results-in-one-round-trip-querybatch)) | `SELECT COUNT(*) as count FROM ((SELECT …) UNION (SELECT …)) as union_count` and the union with `LIMIT 1`, legs of the batch's `UNION ALL` · 1 | `union.count()` / `union.firstOrDefault()` awaited beside the batch (a statement each: 3 instead of 1); a paged union for the total (its count counts its own `LIMIT` / `OFFSET`); a union whose legs declare a data-modifying CTE (refused as a count or first row) |
 | [Independent lists of thousands of rows each, free pool connections](./guides/batching-and-prepared-queries.md#choose-the-right-tool) | `Promise.all` of `toList()` | N statements, run concurrently · N | `QueryBatch`: `bench/querybatch`, 10 lists of 2,000 rows on a local server, 16 ms with `Promise.all`, 24 ms as one statement |
-| [Run one query shape many times with new values (a hot path)](./guides/batching-and-prepared-queries.md#run-one-query-shape-many-times-pick-the-tool-by-client) | by client ([recipe](#run-one-query-shape-many-times-pick-the-tool-by-client)): on `PostgresClient` the ordinary builder on a context with `preparedStatements: true`, plus `MockRowCache.setEnabled(true)` once at startup; on `PgClient`, `BunClient`, `PGliteClient` `prepare(name)` with `sql.placeholder(name)`, then `execute(values)` | the same text on every call · 1 statement per call; on `PostgresClient` the named statement costs 2 network round trips on its first use per connection, then 1 (unnamed with parameters: 2 every time) | `prepare()` on `PostgresClient` (never named: 2 network round trips per call) or wherever the query needs logging, a timeout or slow-query reports (it bypasses the executor); texts that vary per call (`inArray()` lengths, `limit()` / `offset()` values) under `preparedStatements` |
-| [Less query-build CPU on a hot path with many query shapes](./guides/configuration.md#cut-query-build-cpu-mockrowcache) | `MockRowCache.setEnabled(true)` once at startup; keep the ordinary builders | unchanged SQL · unchanged round trips | `prepare()` when the query also needs logging or a timeout; the switch in a process that builds mostly one-off shapes (it retains memory: up to 2,000 mock-row and 2,000 lateral-SQL entries, 5,000 navigation paths) |
+| [Run one query shape many times with new values (a hot path)](./guides/batching-and-prepared-queries.md#run-one-query-shape-many-times-pick-the-tool) | the ordinary builder with `StatementCache.setEnabled(true)` and `MockRowCache.setEnabled(true)` once at startup (since 1.0.50); for the hottest few `prepare(name)` with `sql.placeholder(name)`, then `execute(values)` ([recipe](#run-one-query-shape-many-times-pick-the-tool)); on `PostgresClient` a context with `preparedStatements: true` for both | the same text on every call · 1 statement per call; on `PostgresClient` the named statement costs 2 network round trips on its first use per connection, then 1 (unnamed with parameters: 2 every time) | a `prepare()`d query whose callbacks read the time, a flag or the request (they run once); texts that vary per call (`inArray()` lengths, `limit()` / `offset()` values) under `preparedStatements` |
+| [Less query-build CPU across all queries of a server](./guides/configuration.md#build-the-sql-of-a-query-once-statementcache) | `StatementCache.setEnabled(true)` and `MockRowCache.setEnabled(true)` once at startup; keep the ordinary builders | unchanged SQL · unchanged round trips | `prepare()` everywhere; the switches in a process that builds mostly one-off shapes (they retain memory: up to 64 MB of statements, 2,000 mock-row and 2,000 lateral-SQL entries, 5,000 navigation paths) |
 | [A derived set read in several places of one statement](./guides/cte-guide.md#read-one-cte-from-several-subqueries-declare-it-once) | a CTE: `new DbCteBuilder().with(name, query)` and `.with(cte)` on the executing query | `WITH "older_users" AS (…)`, every reader reads it by name · 1 | the same CTE without `.with()`: each reader declares and binds its own copy (params `[30, 30]`) |
 | [A read model (joins, aggregates) many queries share](./guides/schema-configuration.md#expose-a-read-only-view-modelview) | a model-managed view: `model.view(…)` in `setupModel()`, read through a `this.view(Class)` getter | the view's own query, which PostgreSQL inlines into the reading statement · 1 | repeating the same joins in every query; writes to the view (refused) |
 | [One list over several tables](./guides/querying.md#combine-result-sets-union-unionall) | `a.select(…).unionAll(b.select(…))` | `(SELECT …) UNION ALL (SELECT …) ORDER BY "label" ASC LIMIT 4` · 1 | two queries merged in JS; legs that list their keys in different orders (columns match by position) |
@@ -950,47 +950,46 @@ on its own.
 Guides: [Read several independent results in one round trip](./guides/batching-and-prepared-queries.md#read-several-independent-results-in-one-round-trip-querybatch),
 [Count a union or read its first row in a batch](./guides/batching-and-prepared-queries.md#count-a-union-or-read-its-first-row-in-a-batch).
 
-### Run one query shape many times: pick the tool by client
+### Run one query shape many times: pick the tool
 
 A hot path that runs one query shape thousands of times with new values (a lookup per request, a filter per job)
-costs a query build in your process and a parse and plan on the server per call. Two mechanisms cut them, and they do
-not combine: `prepare(name)` + `sql.placeholder()` builds the SQL once but always sends an unnamed statement and
-bypasses the executor; `preparedStatements: true` names the statement on the server, honored by `PostgresClient`
-only. The client decides:
+costs a query build in your process and a parse and plan on the server per call. Each has a remedy, and they go
+together:
 
-| Client | Use | Statements per call | Why |
-|---|---|---|---|
-| `PostgresClient` | the ordinary builder on a context with `preparedStatements: true`, plus `MockRowCache.setEnabled(true)` once at startup | 1: a named statement, 2 network round trips on its first use per pooled connection, then 1 | `prepare()` is never named there: Parse/Describe, then Bind/Execute, 2 network round trips on every call |
-| `PgClient` | `prepare(name)` + `sql.placeholder(name)`, then `execute(values)` | 1 network round trip | node-postgres sends an unnamed statement in one round trip; `preparedStatements` is ignored |
-| `BunClient` | `prepare(name)` + `sql.placeholder(name)` | 1 | Bun.SQL names statements itself (its `prepare` option, default `true`); `prepare()` saves the build |
-| `PGliteClient` | `prepare(name)` + `sql.placeholder(name)` | 1 (in-process, no network) | ignores `preparedStatements`; `prepare()` saves the build |
+| Cost | Remedy | Clients |
+|---|---|---|
+| the build, for every query of the process | `StatementCache.setEnabled(true)` and `MockRowCache.setEnabled(true)` once at startup: the ordinary builder's callbacks run, its SQL is the one kept from the first call | all |
+| the build, for one query | `prepare(name)` + `sql.placeholder(name)`, then `execute(values)`: nothing is evaluated again | all |
+| the parse on the server | `preparedStatements: true` on the context names the statements of both: 2 network round trips on the first use of a text per pooled connection, then 1; unnamed with parameters: 2 every time | `PostgresClient`; the others ignore it (`PgClient` sends an unnamed statement in 1, `BunClient` names its statements itself, `PGliteClient` runs in the process) |
 
-On every client, keep the ordinary builder (with `MockRowCache` for the build cost) when the query needs logging,
-`onQueryTakingTooLong` reports, a timeout or a value bound through a column's custom mapper: `PreparedQuery.execute()`
-gets none of them (a placeholder value skips the mapper's `toDriver`).
+Start with the switches: no query changes. `prepare()` the few queries at the top of a CPU profile. It asks for a
+placeholder for each value that changes (what a callback reads otherwise is read once, for good) and for the stored value
+where a column has a custom mapper (a placeholder value skips the mapper's `toDriver`).
 
 ```ts
-import { gt, MockRowCache, sql } from 'linkgress-orm';
+import { gt, MockRowCache, sql, StatementCache } from 'linkgress-orm';
 
-// PgClient, BunClient, PGliteClient: build once, execute many times
+StatementCache.setEnabled(true); // both once at startup
+MockRowCache.setEnabled(true);
+const db = new AppDatabase(client, { preparedStatements: true }); // named on PostgresClient, ignored by the others
+
+// The ordinary builder: its SQL is built by the first call
+const popular = (minViews: number) =>
+  db.posts.where(p => gt(p.views, minViews)).select(p => ({ id: p.id, title: p.title })).toList();
+await popular(100); // [{ id: 2, title: 'Alice Post 2' }, { id: 3, title: 'Bob Post' }]
+await popular(160); // [{ id: 3, title: 'Bob Post' }]
+
+// One of the hottest: nothing is evaluated again
 const byMinViews = db.posts
   .where(p => gt(p.views, sql.placeholder('minViews')))
   .select(p => ({ id: p.id, title: p.title }))
   .prepare<{ minViews: number }>('byMinViews');
-await byMinViews.execute({ minViews: 100 });   // [{ id: 2, title: 'Alice Post 2' }, { id: 3, title: 'Bob Post' }]
-await byMinViews.execute({ minViews: 160 });   // [{ id: 3, title: 'Bob Post' }]
-
-// PostgresClient: the ordinary builder, named on the server, cheaper to build
-MockRowCache.setEnabled(true);                                   // once at startup
-const preparedDb = new AppDatabase(client, { preparedStatements: true });
-const popular = (minViews: number) =>
-  preparedDb.posts.where(p => gt(p.views, minViews)).select(p => ({ id: p.id, title: p.title })).toList();
-await popular(100);
-await popular(160);
+await byMinViews.execute({ minViews: 100 });
+await byMinViews.execute({ minViews: 160 });
 ```
 
 Both forms send the same text with a new value per call (captured on `PgClient`, which does not name statements;
-on `PostgresClient` the second form's text is a named statement):
+on `PostgresClient` it is one named statement):
 
 ```sql
 SELECT "posts"."id" as "id", "posts"."title" as "title"
@@ -1004,16 +1003,17 @@ WHERE "posts"."views" > $1
 -- params: [ 160 ]
 ```
 
-> **Efficiency:** neither form saves statements: each call is 1. `prepare()` skips the build, `MockRowCache` shortens
-> it (a checkout burst measured in 0.4.67: 42–45 to 92–104 orders/s), and a named statement skips the server's parse
-> and postgres.js's describe round trip (a 16 KB cart read: 7.35 ms unnamed, 0.95 ms named, on one connection).
+> **Efficiency:** neither form saves statements: each call is 1. The two caches and `prepare()` save work in your
+> process ([measured](./guides/batching-and-prepared-queries.md#run-one-query-shape-many-times-pick-the-tool)), and a
+> named statement skips the server's parse and postgres.js's describe round trip (a 16 KB cart read: 7.35 ms unnamed,
+> 0.95 ms named, on one connection).
 
 > **Pitfall:** under `preparedStatements` every distinct text is one cached statement per pooled connection. Keep the
 > text stable: `eqAny()` instead of `inArray()` for lists, `.withPreparedStatements(false)` on paging queries whose
 > `limit()` / `offset()` values are written into the text. After five executions PostgreSQL may switch to a generic
 > plan; measure wide analytical shapes before naming them.
 
-Guides: [Run one query shape many times](./guides/batching-and-prepared-queries.md#run-one-query-shape-many-times-pick-the-tool-by-client),
+Guides: [Run one query shape many times](./guides/batching-and-prepared-queries.md#run-one-query-shape-many-times-pick-the-tool),
 [Send statements named on the server](./guides/configuration.md#send-statements-named-on-the-server-preparedstatements),
 [Cut query-build CPU](./guides/configuration.md#cut-query-build-cpu-mockrowcache).
 
@@ -2160,10 +2160,9 @@ Details and the SQL of every shape: [Collection strategies](./collection-strateg
   there).
 - **Don't** fetch ids, then query by them → **Do** use `inSubquery()`, `exists()` or a navigation: 1 statement instead
   of 2.
-- **Don't** use `prepare()` for a hot path on `PostgresClient` → **Do** run the ordinary builder on a
-  `preparedStatements: true` context, with `MockRowCache.setEnabled(true)`: `PreparedQuery.execute()` is never named
-  (2 network round trips per call there) and skips logging and timeouts. On `PgClient`, `BunClient` and
-  `PGliteClient`, `prepare()` is the choice.
+- **Don't** `prepare()` every query to save CPU → **Do** switch on `StatementCache` and `MockRowCache` at startup: the
+  ordinary builders then build their SQL once, and nothing their callbacks read is frozen. Keep `prepare()` for the few
+  queries at the top of a CPU profile.
 - **Don't** send a query per id, or `inArray()` with lists of varying length → **Do** use `inArrayOpt()` or `eqAny()`:
   1 statement, and at most 8 `IN` texts, 1 array text and 1 empty-list text (`eqAny()`: 1 text) instead of one text
   per length.

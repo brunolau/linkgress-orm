@@ -210,15 +210,16 @@ copy builds the other refuses (`exists() expects a subquery …`):
   imports without the `aot` condition. Pass it yourself: `bun test --aot --conditions aot`.
 
 **What it brings.** Measured with a client that answers at once, so only linkgress's own work counts (Bun 1.5.0, Windows
-x64, medians of 5 runs):
+x64, medians of 9 runs):
 
 | | `bun run` | `bun compile` |
 |---|---|---|
-| First query done after the start of the process | 134 ms | 9 ms |
-| Memory of the process | 143 MB | 48 MB |
+| First query done after the start of the process | 186 ms | 11 ms |
+| Memory of the process | 148 MB | 50 MB |
 
-Building a query and mapping its rows took 18 % to 35 % less CPU time in the first seconds. After a longer warm-up the
-just-in-time compiler caught up, and both took about the same.
+A warm program spends about as long on a query either way: building it and mapping its rows took up to 15 % less CPU
+time in the compiled one. What makes queries cheaper, compiled or not, are two switches: [Build the SQL of a query
+once](./guides/configuration.md#build-the-sql-of-a-query-once-statementcache).
 
 ## Declare the dependency in a library
 

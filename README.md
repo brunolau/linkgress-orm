@@ -34,6 +34,7 @@
 - **Bulk Writes** - `insertBulk()`, `upsertBulk()` with `updateSet` / `updateWhere` expressions, `bulkUpdate()` with `set` / `where`, `insertFrom()`, `insertWithChildren()`
 - **Fluent Update/Delete** - Chain `.where().update()` and `.where().delete()` with RETURNING support
 - **Batching** - `QueryBatch` sends several independent reads in one round trip; `MutationBatch` several writes in one atomic statement
+- **SQL Built Once** - Opt-in: a query that runs again with other values is sent with the SQL kept from the first run, with no change to your queries (`StatementCache`)
 - **Prepared Queries** - Build queries once, execute many times with named placeholders (`sql.placeholder()` + `.prepare()`)
 - **Server-Side Prepared Statements** - Opt-in named statements on the `postgres` driver, overridable per query with `.withPreparedStatements()`
 - **Transactions and Locks** - `db.transaction()`, row locks with `forUpdate()`, transaction-scoped advisory locks
@@ -243,9 +244,9 @@ bun compile ./app.ts     # one executable: runs without Bun, node_modules or the
 
 - **Nothing to set up.** The package ships its TypeScript source beside the JavaScript build and points Bun's compiler to
   it, so linkgress is compiled with its types and with the options it needs. You never build linkgress yourself.
-- **Nothing changes elsewhere.** Node.js, `bun run`, bundlers and TypeScript load the same JavaScript build as before.
-- **What it brings.** In our measurement a compiled program had its first query done 9 ms after it started, instead of
-  134 ms, and used a third of the memory. Once a program is warm, queries take about as long either way.
+- **Nothing to change elsewhere.** Node.js, `bun run`, bundlers and TypeScript load the JavaScript build, as before.
+- **What it brings.** In our measurement a compiled program had its first query done 11 ms after it started, instead of
+  186 ms, and used a third of the memory. Once a program is warm, queries take about as long either way.
 
 An npm package cannot hold the machine code itself: Bun compiles a whole program at once, for one platform. What works in
 an executable, and the few things that need a flag (PGlite, migration files):

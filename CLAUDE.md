@@ -50,6 +50,8 @@ an option):
   array per column (`LogicalCondition.renderKeyMembership`: `(a, b) IN (SELECT … FROM unnest(…))`,
   one column `= ANY(…)`); anything else in an arm, or a `context.substitute`, renders as written
 - **Opt-in query-build caches** — `MockRowCache.setEnabled(true)` also gates `NavigationPathCache`
+  and `LateralSqlCache`; `StatementCache.setEnabled(true)` (1.0.50) keeps the SQL of whole statements, see
+  Kept Statements
 
 ## npm Package and Bun AOT
 
@@ -130,6 +132,30 @@ A `FieldRef` object looks like:
   __mapper: ...,                     // optional column type mapper
 }
 ```
+
+The rows a callback over a table, a grouped query or an own-columns row gets are read ON DEMAND
+(`src/query/row-on-demand.ts`): a Proxy that makes a member when it is read. The first look at it as an object
+(`{ ...row }`, `Object.keys(row)`, an assignment) puts every member on the row and gives up the traps. A callback that
+returns the row nobody looked at selects the whole table row; one that changed it selects what it returns
+(`SelectQueryBuilder.selectFromRow()`, pinned by `tests/queries/rows-on-demand.test.ts`).
+
+### Kept Statements (`StatementCache`, 1.0.50)
+`src/query/statement-cache.ts`, `src/query/statement-shape.ts`. A query writes its SHAPE (`writeShape()` next to its
+`buildSql()`): all its SQL depends on as atoms, compared with `===`, and the values it binds apart from them. A query
+whose shape came before gets the SQL kept then, with its own values. When you touch a query node:
+
+- **What `buildSql()` reads, `writeShape()` writes**, in the same change. A field left out hands one query the SQL of
+  another. `tests/queries/statement-cache.test.ts` lists every field that is not in a shape, with the reason
+  (`NOT_IN_A_SHAPE`): a new field fails it until it is written or listed. A class without `writeShape()` is built every
+  time (`refuse`): slower, never wrong
+- **A value goes in with `shape.bound()`, in the form the driver gets** (after the column's `toDriver`). Its `$n` is found
+  by the value, so the order does not matter
+- **How a value is READ belongs to the query that runs**, at the root. A collection's items are read by what the build
+  left on its builder: `_readPlan()` / `_adoptReadPlan()`, and `shape.mapper()` for the readers inside
+- **A setting that changes SQL calls `StatementCache.forget()`** in its setter
+- **Shape and SQL share ONE evaluation of a selector** (`once()`, `SharedSelection`): a callback may read the clock
+- Check it with `bun tests/run.ts --memory --statement-cache verify` (the in-memory half of `--parity` does it) and a
+  longer random search (`tests/README.md`, "Random queries"); add the new node to `tests/utils/random-query.ts`
 
 ### Navigation Resolution
 `ReferenceQueryBuilder.createMockTargetRow()` creates nested mock objects for navigation properties (e.g., `ot.task!.level!.createdBy!.email`). Each level creates a new `ReferenceQueryBuilder` with:

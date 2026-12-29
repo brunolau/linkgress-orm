@@ -36,7 +36,7 @@ table row links for every option, the [API Index](./api-index.md) to confirm a m
 | turn a JS list, JS rows or a jsonb document into rows | [Set-returning Functions](./guides/set-returning-functions.md#decide-which-function-which-source) |
 | write a cast, CASE, a NULL default, a string, date, JSONB or array expression | [SQL Expression Helpers](./guides/sql-expressions.md#pick-a-helper-for-the-job) |
 | send several independent reads, or a page and its total, in one round trip | [Batching and Prepared Queries](./guides/batching-and-prepared-queries.md#choose-the-right-tool) |
-| run one query shape many times with new values (a hot path) | [Batching and Prepared Queries: pick the tool by client](./guides/batching-and-prepared-queries.md#run-one-query-shape-many-times-pick-the-tool-by-client) (`prepare()` or `preparedStatements`) |
+| run one query shape many times with new values (a hot path) | [Batching and Prepared Queries: pick the tool](./guides/batching-and-prepared-queries.md#run-one-query-shape-many-times-pick-the-tool) (`StatementCache`, `prepare()`, `preparedStatements`) |
 | insert, upsert, update or delete rows, or replace a per-row write loop | [Inserts, Updates, Upserts and Deletes](./guides/insert-update-guide.md#choose-a-write) |
 | read back what a write changed in the same statement | [Inserts, Updates, Upserts and Deletes: `.returning()`](./guides/insert-update-guide.md#read-back-what-a-write-changed-returningselector) |
 | send several independent writes in one round trip, with legs that may not fit the statement | [Inserts, Updates, Upserts and Deletes: `MutationBatch`](./guides/insert-update-guide.md#run-independent-writes-in-one-round-trip-mutationbatch), [`ifFits`](./guides/insert-update-guide.md#register-a-leg-only-when-the-statement-can-carry-it-iffits-since-1032) |
@@ -60,7 +60,7 @@ table row links for every option, the [API Index](./api-index.md) to confirm a m
 ## Reading data
 
 - [Querying](./guides/querying.md) — terminals, projections, `where()` and NULL semantics, list matching, text search, ordering, paging, navigations, collections (a mapped column compared and aggregated through its mapper), joins, `agg`, `groupBy()` (a group's members and distinct counts: `g.arrayAgg()`, `g.countDistinct()`), window functions, unions, row locks, raw SQL.
-- [Batching and Prepared Queries](./guides/batching-and-prepared-queries.md) — `QueryBatch` (several reads, a page and its total, or a union's count and first row, in one round trip), `future()`, `FutureQueryRunner`, `prepare()` with `sql.placeholder()`.
+- [Batching and Prepared Queries](./guides/batching-and-prepared-queries.md) — `QueryBatch` (several reads, a page and its total, or a union's count and first row, in one round trip), `future()`, `FutureQueryRunner`, `prepare()` with `sql.placeholder()` (also in a transaction or a batch), and which tool keeps a repeated query's SQL.
 - [Collection Strategies](./collection-strategies.md) — how collections render under `lateral` (default), `cte` and `temptable`: SQL, round trips per driver, measurements, foreign-key indexes.
 - [Lateral Navigation Joins](./guides/lateral-navigation-joins.md) — `lateralJoin()` (since 1.0.23): one reference navigation as a per-row key probe instead of a plain join.
 - [Subqueries](./guides/subquery-guide.md) — `exists()` / `notExists()`, `inSubquery()`, `eqAnySubquery()`, scalar subqueries, derived-table joins, and when a join, a collection or a CTE fits better.

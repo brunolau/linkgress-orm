@@ -2,7 +2,7 @@
 
 > **For agents:** How do I get several independent results in one round trip, and run one query shape many times without rebuilding it?
 > **Use this page when:** a screen or endpoint needs two or more independent reads, a page plus its total count, a grouped read next to other reads, the same query with different values many times, or a read's SQL and parameters without running it. **Look elsewhere when:** one read needs another read's result (the posts of the users a search finds) → [Querying guide](./querying.md) (navigations and collections in one statement); several writes in one statement → [Inserts, updates, upserts and deletes](./insert-update-guide.md#run-independent-writes-in-one-round-trip-mutationbatch); named server-side statements → [Configuration](./configuration.md#send-statements-named-on-the-server-preparedstatements)
-> **Key APIs:** `QueryBatch`, `future()`, `futureFirstOrDefault()`, `futureCount()`, `FutureQueryRunner.runAsync()`, `prepare()`, `sql.placeholder()`, `PreparedQuery`, `MutationBatch` · **Round trips:** `QueryBatch` 1 for any number of reads; N `await`s N; `FutureQueryRunner` 1 only when every future is parameter-free on `PostgresClient` / `BunClient` / `PGliteClient` outside a transaction, otherwise N; `PreparedQuery.execute()` 1 per call
+> **Key APIs:** `QueryBatch`, `future()`, `futureFirstOrDefault()`, `futureCount()`, `FutureQueryRunner.runAsync()`, `prepare()`, `sql.placeholder()`, `PreparedQuery` (`execute()`, `bind()`), `MutationBatch` · **Round trips:** `QueryBatch` 1 for any number of reads; N `await`s N; `FutureQueryRunner` 1 only when every future is parameter-free on `PostgresClient` / `BunClient` / `PGliteClient` outside a transaction, otherwise N; `PreparedQuery.execute()` 1 per call
 
 ## Contents
 
@@ -21,7 +21,7 @@
 - [Run several futures together: `FutureQueryRunner.runAsync()`](#run-several-futures-together-futurequeryrunnerrunasync)
 - [Build a query once and execute it many times: `prepare()`](#build-a-query-once-and-execute-it-many-times-prepare)
 - [Keep server-side prepared statements apart from `prepare()`](#keep-server-side-prepared-statements-apart-from-prepare)
-- [Run one query shape many times: pick the tool by client](#run-one-query-shape-many-times-pick-the-tool-by-client)
+- [Run one query shape many times: pick the tool](#run-one-query-shape-many-times-pick-the-tool)
 - [Write several independent changes in one statement: `MutationBatch`](#write-several-independent-changes-in-one-statement-mutationbatch)
 - [Pitfalls](#pitfalls)
 - [See also](#see-also)
@@ -36,17 +36,17 @@
 | The count or the first row of a union next to other reads | `addCount(union)` / `addFirstOrDefault(union)` (since 1.0.31) | `SELECT COUNT(*) as count FROM (<union>) as union_count` leg, or the union with `LIMIT 1` · 1 | `union.count()` beside the batch (a second round trip); `addList(union)` and `.length` in JS (ships every row) |
 | One read needs another read's result | one query with navigations or collections ([Querying guide](./querying.md)) | one statement with joins / `LATERAL` / CTEs · 1 under the default `lateral` or the `cte` strategy (`temptable` sends several) | a chain of `await`s feeding ids into the next query |
 | Independent lists of thousands of rows each, pool has free connections | `Promise.all` of `toList()` | N statements, run concurrently · N | `QueryBatch`: aggregating 20 000 rows into JSON cost more than the round trips it saved (see [Measured](#read-several-independent-results-in-one-round-trip-querybatch)) |
-| The same query shape many times with different values | by client ([pick the tool by client](#run-one-query-shape-many-times-pick-the-tool-by-client)): `PgClient`, `BunClient`, `PGliteClient`: `prepare(name)` + `sql.placeholder(name)`, then `execute(values)`; `PostgresClient`: the ordinary builder on a `preparedStatements: true` context, plus `MockRowCache.setEnabled(true)` | the same text on every call · 1 per call | `prepare()` on `PostgresClient` (never named: 2 network round trips per call); rebuilding the builder per call on a hot path without `MockRowCache`; a placeholder in a query run with `toList()` (the server refuses it) or in a batch leg (it can take another leg's value) |
+| The same query shape many times with different values | the ordinary builder with `StatementCache.setEnabled(true)` and `MockRowCache.setEnabled(true)` at boot (since 1.0.50); for the few hottest queries `prepare(name)` + `sql.placeholder(name)`, then `execute(values)` ([pick the tool](#run-one-query-shape-many-times-pick-the-tool)); on `PostgresClient` either way with `preparedStatements: true` | the same text on every call · 1 per call | a query rebuilt per call on a hot path without those switches; a placeholder in a query run with `toList()` (the server refuses it) or put into a batch leg as it is (it can take another leg's value): `bind()` the prepared query |
 | Parameter-free reads as a typed tuple on `PostgresClient` / `BunClient` / `PGliteClient` | `FutureQueryRunner.runAsync([...] as const)` | one simple-protocol message with several statements · 1 | expecting 1 round trip when any future binds a value, on `PgClient`, or inside a transaction (N statements) |
 | A read's SQL and parameters without running it | `future().getSql()` / `future().getParams()` | nothing sent · 0 | `logQueries` (it runs the query); `toSql()` on select builders (does not exist) |
 | Several independent writes | `MutationBatch` ([Inserts, updates, upserts and deletes](./insert-update-guide.md#run-independent-writes-in-one-round-trip-mutationbatch)) | one statement of data-modifying CTEs · 1 | N awaited writes |
-| The server reuses a parsed statement between executions | `preparedStatements: true` or `.withPreparedStatements(true)`, `PostgresClient` only ([Configuration](./configuration.md#send-statements-named-on-the-server-preparedstatements)) | same statement count; after its first run on a connection a named statement skips parse and postgres.js's describe step, and PostgreSQL may switch it to a reused generic plan after 5 executions | expecting `prepare()` to name the statement (it never asks for that) |
+| The server reuses a parsed statement between executions | `preparedStatements: true` or `.withPreparedStatements(true)`, `PostgresClient` only ([Configuration](./configuration.md#send-statements-named-on-the-server-preparedstatements)) | same statement count; after its first run on a connection a named statement skips parse and postgres.js's describe step, and PostgreSQL may switch it to a reused generic plan after 5 executions | expecting `prepare()` alone to name the statement: it is named when the context, the table or the builder says so |
 
 Rules that hold across this page:
 
 1. Independent reads go into one `QueryBatch`, not into N `await`s. The exception is lists of thousands of rows each (see the table above).
 2. Reads that share a parent row can also be one projection: `db.users.where(...).select(u => ({ ..., posts: u.posts!.select(...).toList('posts'), orders: u.orders!.count() }))` is one statement without a batch under the default `lateral` or the `cte` strategy ([Querying guide](./querying.md)); under `temptable` it sends several (11 on `PgClient` for a username, that collection and that count). Use a batch for reads with different roots or filters.
-3. `prepare()` saves query-build CPU, not round trips. Server-side statement reuse (named statements) is `preparedStatements` on `PostgresClient`, a separate switch. For a hot path the client decides which one to use: [Run one query shape many times](#run-one-query-shape-many-times-pick-the-tool-by-client).
+3. `prepare()` and the query-build caches save CPU in your process, not round trips. Server-side statement reuse (named statements) is `preparedStatements` on `PostgresClient`, a separate switch that goes with either: [Run one query shape many times](#run-one-query-shape-many-times-pick-the-tool).
 
 ## Read several independent results in one round trip: `QueryBatch`
 
@@ -640,7 +640,7 @@ Legs built from ONE derived table share its executor and mix (`const posts = db.
 
 `QueryBatch` does not check the parameter total before sending: PostgreSQL accepts at most 65 535 bound parameters per statement, postgres.js refuses 65 534 and more itself (`MAX_PARAMETERS_EXCEEDED`), and `PGliteClient` refuses more than 32 767 before sending (since 1.0.29). A leg whose `or()` lists keys binds one array parameter per column past the threshold (since 1.0.34, [Querying](./querying.md#lists-of-keys-written-as-or-orusesopt-since-1034)).
 
-Not refused: a `sql.placeholder()` inside a leg. A placeholder binds only through `prepare()`, and a batch leg has no values for it. As the batch's only leg, the statement is sent and the server refuses it (`there is no parameter $1`); followed by a leg that binds values, the placeholder's `$1` silently takes that leg's first value:
+Not refused: a `sql.placeholder()` inside a leg that was not prepared. A placeholder gets its value from a `PreparedQuery`: `prepare()` the query and add `prepared.bind(values)` as the leg ([Run a prepared query in a batch](#run-a-prepared-query-in-a-batch-or-with-other-futures-bind)). Left in a builder it has no value. As the batch's only leg, the statement is sent and the server refuses it (`there is no parameter $1`); followed by a leg that binds values, the placeholder's `$1` silently takes that leg's first value:
 
 ```ts
 import { eq, sql, QueryBatch } from 'linkgress-orm';
@@ -795,7 +795,7 @@ All three have `getSql(): string` and `getParams(): any[]`. The type guards `isF
 
 > **Pitfall:** a future is frozen when it is built: a later `limit(1)` on its builder does not change it (verified). It is also bound to the context it was built on: a future built on `db` and executed inside `db.transaction()` runs OUTSIDE the transaction (it counted 3 tags while the transaction's own future counted 4, its uncommitted insert included); a future built on `tx` and executed after the transaction throws `TransactionEndedError` without sending anything.
 
-> **Pitfall:** `sql.placeholder()` belongs to `prepare()`. In a future (as in `toList()`) the statement is sent with the placeholder's `$n` unbound and the server refuses it: `there is no parameter $1` when the query binds nothing else, `bind message supplies 1 parameters, but prepared statement "" requires 2` when it binds one other value (both verified).
+> **Pitfall:** `sql.placeholder()` belongs to `prepare()`. In a future of the builder (as in `toList()`) the statement is sent with the placeholder's `$n` unbound and the server refuses it: `there is no parameter $1` when the query binds nothing else, `bind message supplies 1 parameters, but prepared statement "" requires 2` when it binds one other value (both verified). A prepared query's future has its values: `prepared.bind(values).future()`.
 
 ## Run several futures together: `FutureQueryRunner.runAsync()`
 
@@ -879,7 +879,7 @@ FROM "tags"
 
 ## Build a query once and execute it many times: `prepare()`
 
-`prepare(name)` builds the SQL once, in your process, and returns a `PreparedQuery`; each `execute(values)` binds the values of the `sql.placeholder(name)` slots and sends that same text. Use it on a hot path that re-runs one query shape where query-build CPU matters. It does not save round trips (one statement per `execute()`), and it never asks for a named server-side statement: `PostgresClient`, `PgClient` and `PGliteClient` send it unnamed (on `BunClient`, Bun.SQL's own `prepare` option decides, as for every statement).
+`prepare(name)` builds the SQL once, in your process, and returns a `PreparedQuery`; each `execute(values)` binds the values of the `sql.placeholder(name)` slots and sends that same text. Use it on a hot path that re-runs one query shape where query-build CPU matters: nothing of the query is evaluated again, not even its callbacks. It does not save round trips (one statement per `execute()`). Otherwise the statement is one like the builder's: logged and timed, reported when it is slow, sent named under `preparedStatements`, bounded by `withTimeout()` (since 1.0.50; before, `execute()` went past all of that).
 
 ```ts
 import { eq, sql } from 'linkgress-orm';
@@ -1022,6 +1022,33 @@ WHERE "users"."age" > $1
 -- params: [30]
 ```
 
+### Pass a list
+
+`eqAny()` and `neAll()` take a placeholder for the whole list (since 1.0.50). The value is a JS array of any length, or a PostgreSQL array literal:
+
+```ts
+import { eqAny, sql } from 'linkgress-orm';
+
+const byIds = db.users
+  .where(u => eqAny(u.id, sql.placeholder('ids')))
+  .select(u => ({ username: u.username }))
+  .orderBy(u => u.username)
+  .prepare<{ ids: number[] }>('byIds');
+
+await byIds.execute({ ids: [1, 3] }); // alice, charlie
+await byIds.execute({ ids: [] });     // []
+```
+
+```sql
+SELECT "users"."username" as "username"
+FROM "users"
+WHERE ("users"."id" = ANY($1::integer[]))
+ORDER BY "username" ASC
+-- params: ["{1,3}"]
+```
+
+`cast(sql.placeholder('ids'), 'integer[]')` is the same list for a template of your own, and `cast(sql.placeholder('from'), 'timestamp')` types a value PostgreSQL cannot tell the type of (`$1 IS NULL` alone is refused with `could not determine data type of parameter $1`).
+
 ### Reuse one placeholder name
 
 The same name used twice is one parameter:
@@ -1047,7 +1074,9 @@ WHERE ("users"."age" = $1 OR "users"."age" > $1)
 
 ### Know which values stay fixed
 
-Every other value the query binds (a literal operand such as `eq(u.isActive, true)`, a `param()`, a CTE's parameters) is bound on every execution with the value it had when the query was prepared; only the placeholders change.
+Every other value the query binds (a literal operand such as `eq(u.isActive, true)`, a `param()`, a CTE's parameters) is bound on every execution with the value it had when the query was prepared; only the placeholders change. The same goes for whatever your callbacks read or decide: they ran once.
+
+> **Pitfall:** a query prepared at boot with `lt(p.publishedAt, new Date())` compares with the time of the boot for as long as the process runs, and an `if (onlyActive)` around a filter is decided for good. Make each such value a placeholder (`sql.placeholder('now')`), and prepare one query per shape: a `Map` from the decision to its `PreparedQuery`, with a bounded number of keys.
 
 ```ts
 import { and, eq, gte, param, sql } from 'linkgress-orm';
@@ -1066,6 +1095,54 @@ FROM "users"
 WHERE ("users"."is_active" = $1 AND "users"."age" >= $2 AND "users"."email" = CAST($3 AS text))
 -- params: [true, 30, "bob@test.com"]
 ```
+
+### Run a prepared query inside a transaction
+
+A `PreparedQuery` belongs to the context it was prepared on, usually the root one, for the life of the process. To run it inside a transaction, hand `execute()` the transaction's context (since 1.0.50):
+
+```ts
+await db.transaction(async tx => {
+  await tx.users.where(u => eq(u.id, 2)).update({ username: 'robert' });
+  await getUserById.execute({ userId: 2 }, tx); // [{ id: 2, username: 'robert' }]: sees the transaction's own write
+  await getUserById.execute({ userId: 2 });     // on the root context: another connection, still 'bob'
+});
+```
+
+The options of that context apply (its logger, its slow-query threshold), with what the prepared query set itself on top (`withTimeout()`, `expectedExecutionTime()`, `withPreparedStatements()`). Once the transaction has ended, its context is refused with a `TransactionEndedError`. A context of another kind of client (`BunClient` instead of `PgClient`) is refused as well: the SQL carries arrays in the form the client it was built for can read.
+
+### Run a prepared query in a batch, or with other futures: `bind()`
+
+`prepared.bind(values)` is the prepared query with its values, ready to run with others (since 1.0.50). It costs no build. A `QueryBatch` takes it for a leg, `.future()` / `.futureFirstOrDefault()` give its futures:
+
+```ts
+import { and, eq, gt, QueryBatch } from 'linkgress-orm';
+
+const batch = new QueryBatch();
+const user = batch.addFirstOrDefault(getUserById.bind({ userId: 1 }), 'user');
+const posts = batch.addList(
+  db.posts.where(p => and(eq(p.userId, 1), gt(p.views, 100))).select(p => ({ title: p.title })), 'posts');
+await batch.executeBatch();
+
+batch.getItem(user);  // { id: 1, username: 'alice' }
+batch.getList(posts); // [{ title: 'Alice Post 2' }]
+```
+
+```sql
+SELECT 0 AS __batch_ix, coalesce(json_agg(row_to_json(__batch_q)), '[]'::json) AS __batch_items FROM (
+SELECT "users"."id" as "id", "users"."username" as "username"
+FROM "users"
+WHERE "users"."id" = $1
+) __batch_q
+UNION ALL
+SELECT 1 AS __batch_ix, coalesce(json_agg(row_to_json(__batch_q)), '[]'::json) AS __batch_items FROM (
+SELECT "posts"."title" as "title"
+FROM "posts"
+WHERE ("posts"."user_id" = $2 AND "posts"."views" > $3)
+) __batch_q
+-- params: [1, 1, 100]
+```
+
+In a transaction bind it there, `getUserById.bind({ userId: 1 }, tx)`: all legs of a batch run on one context. The SQL is the one that was prepared, so `futureFirstOrDefault()` adds no `LIMIT 1`: prepare the query with `.limit(1)`. There is no `addCount()` of a bound query; count the builder.
 
 ### Inspect a prepared query
 
@@ -1093,12 +1170,13 @@ prepared.getSql();
 | A placeholder value is missing | throws `Missing parameter: userId`; nothing sent |
 | An extra key | ignored |
 | A placeholder compared with a column that has a custom mapper (`gt(u.lastActiveAt, sql.placeholder('since'))`, an integer column mapped to `Date`) | the raw JS value is bound, without the mapper's `toDriver`: the server refuses it (`invalid input syntax for type integer`). Pass the value the column stores, or use a plain value (`gt(u.lastActiveAt, date)` binds the converted integer) |
-| The context logs (`logQueries`, `logFailedQueries`) or reports slow statements (`onQueryTakingTooLong`) | `execute()` is not logged or timed: it calls the client directly (no logger line, while the same query through `toList()` logged two) |
-| The builder had `.withTimeout(5000)` | ignored: no `SET LOCAL statement_timeout` (captured on `PostgresClient`) |
-| The context has `preparedStatements: true` | the statement is still sent unnamed on `PostgresClient` (no `pg_prepared_statements` entry) |
+| The context logs (`logQueries`, `logFailedQueries`) or reports slow statements (`onQueryTakingTooLong`) | logged, timed and reported like the builder's own statement, with the caller of `execute()` in the report's stack (since 1.0.50) |
+| The builder had `.withTimeout(5000)`, `.expectedExecutionTime(ms)` or `.withPreparedStatements(bool)` | holds for every execution (since 1.0.50) |
+| The context has `preparedStatements: true` | the statement is sent named on `PostgresClient` (since 1.0.50) |
 | The context has `rawResult: true` with an executor duty such as `logFailedQueries: true` | honored: raw driver rows (`publishTime: 570` instead of `{ hour: 9, minute: 30 }`) |
-| Built on `db`, executed inside `db.transaction()` | runs outside the transaction (it did not see the transaction's uncommitted row; the same query prepared from `tx` did) |
-| Built on `tx`, executed after the transaction | throws `TransactionEndedError`; nothing sent |
+| `traceTime: true` | no trace: there is no build to time |
+| Built on `db`, `execute(values)` inside `db.transaction()` | runs outside the transaction: hand it the transaction's context, `execute(values, tx)` |
+| Executed on a transaction's context after the transaction ended | throws `TransactionEndedError`; nothing sent |
 
 ### A complete example
 
@@ -1151,53 +1229,56 @@ ORDER BY "username" ASC
 
 ## Keep server-side prepared statements apart from `prepare()`
 
-Two different mechanisms carry the word "prepared". They do not combine: `PreparedQuery.execute()` never asks for a named statement, whatever `preparedStatements` says. (On `BunClient` neither mechanism decides naming: Bun.SQL's own `prepare` constructor option, default `true`, applies to every statement it sends.)
+Two different mechanisms carry the word "prepared", and they go together: `prepare()` saves the build in your process, a named statement the parse on the server. A `PreparedQuery` is sent named when its context, its table or its builder says so (since 1.0.50; before, never). (On `BunClient` neither mechanism decides naming: Bun.SQL's own `prepare` constructor option, default `true`, applies to every statement it sends.)
 
 | | `prepare()` + `sql.placeholder()` | `preparedStatements: true` / `.withPreparedStatements(true)` |
 |---|---|---|
 | What it saves | client-side query build per call | server-side parse per call (the plan too, once PostgreSQL switches the statement to a generic plan), and postgres.js's describe round trip |
 | Clients | all | `PostgresClient` only (others ignore it) |
-| On the wire | unnamed statement, every call (`PostgresClient`, `PgClient`, `PGliteClient`) | named statement, created once per distinct text per pooled connection |
-| Applies to | `PreparedQuery.execute()` | builder terminals, `future().execute()`, `QueryBatch` (verified named) |
-| Never applies to | builder terminals, futures, batches | `PreparedQuery.execute()`, `db.query()`, `FutureQueryRunner`'s multi-statement message, `MutationBatch`, statements without parameters |
+| On the wire | the statement as its context sends it | named statement, created once per distinct text per pooled connection |
+| Applies to | `PreparedQuery.execute()`, `bind()` | builder terminals, `PreparedQuery.execute()`, `future().execute()`, `QueryBatch` (verified named) |
+| Never applies to | builder terminals | `db.query()`, `FutureQueryRunner`'s multi-statement message, `MutationBatch`, statements without parameters |
 | Configure in | the query | the context, a table, a builder or a batch ([Configuration](./configuration.md#send-statements-named-on-the-server-preparedstatements)) |
 
-To get named statements and a cheaper build on `PostgresClient`, use the ordinary builder on a context with `preparedStatements: true` and reduce its build cost with the query-build caches (`MockRowCache.setEnabled(true)`, see [Configuration](./configuration.md#cut-query-build-cpu-mockrowcache)); the caches shorten each build, `prepare()` skips it, and only the builder's statements can be named.
+## Run one query shape many times: pick the tool
 
-## Run one query shape many times: pick the tool by client
+For one query shape run thousands of times with new values, each call is 1 statement whatever you do. What differs is the work in your process and, on postgres.js, the parse on the server and the network round trips per statement.
 
-For one query shape run thousands of times with new values, the client decides between the two mechanisms above. Each call is 1 statement either way; what differs is the build in your process, the parse on the server and, on postgres.js, the network round trips per statement.
-
-| Client | Use | Network round trips per call | Why |
+| Work in your process | What each call still does | Bun 1.5 | Node.js 26 |
 |---|---|---|---|
-| `PostgresClient` | the ordinary builder on a context with `preparedStatements: true`, plus `MockRowCache.setEnabled(true)` once at startup | 2 on the first use of the text per pooled connection, then 1 | `prepare()` sends an unnamed statement: Parse/Describe, then Bind/Execute, 2 network round trips on EVERY call, and no logging or timeout |
-| `PgClient` | `prepare(name)` + `sql.placeholder(name)`, then `execute(values)` | 1 | node-postgres sends an unnamed statement in one round trip; it ignores `preparedStatements` |
-| `BunClient` | `prepare(name)` + `sql.placeholder(name)` | 1 statement; Bun.SQL decides how it prepares it | Bun.SQL names statements itself (its `prepare` option, default `true`), so `prepare()` only has to save the build |
-| `PGliteClient` | `prepare(name)` + `sql.placeholder(name)` | none: in-process | it ignores `preparedStatements` |
+| The ordinary builder | evaluates the callbacks, puts the SQL together | 50 µs | 105 µs |
+| … with `StatementCache.setEnabled(true)` and `MockRowCache.setEnabled(true)` once at startup ([Configuration](./configuration.md#build-the-sql-of-a-query-once-statementcache)) | evaluates the callbacks, and takes the SQL kept from the first call | 9 µs | 12 µs |
+| `prepare(name)` + `sql.placeholder(name)`, then `execute(values)` | copies the values | 1.0 µs | 1.1 µs |
 
-On every client, keep the ordinary builder with `MockRowCache` when the query needs what `PreparedQuery.execute()` skips: logging, `onQueryTakingTooLong` reports, `.withTimeout()` (`PostgresClient`), or a value bound through a column's custom mapper (a placeholder value skips `toDriver`).
+Measured is the CPU time per call with a client that answers at once: a query that reads a column through a navigation, with three filters, an order and a limit, and maps 5 rows.
+
+- **Turn the two caches on** in any server that runs the same queries over and over. No query has to change, values go through their column's mapper as always, and a filter behind an `if` stays what it is.
+- **`prepare()` the few queries at the top of a CPU profile.** It asks for more care: placeholders for every value that changes, one prepared query per shape ([Know which values stay fixed](#know-which-values-stay-fixed)), and the stored value for a column with a custom mapper.
+- **On `PostgresClient` add `preparedStatements: true`** to the context, for both: an unnamed statement with parameters takes 2 network round trips on every call (Parse/Describe, then Bind/Execute), a named one 2 on its first use per pooled connection and then 1. `PgClient` sends an unnamed statement in 1, `BunClient` names its statements itself, `PGliteClient` runs in the process; all three ignore the option.
 
 ```ts
-import { gt, MockRowCache, sql } from 'linkgress-orm';
+import { gt, MockRowCache, sql, StatementCache } from 'linkgress-orm';
 
-// PgClient, BunClient, PGliteClient: build once, execute many times
+StatementCache.setEnabled(true); // both once at startup
+MockRowCache.setEnabled(true);
+const db = new AppDatabase(client, { preparedStatements: true }); // named on PostgresClient, ignored by the others
+
+// The ordinary builder: its SQL is built by the first call
+const popular = (minViews: number) =>
+  db.posts.where(p => gt(p.views, minViews)).select(p => ({ id: p.id, title: p.title })).toList();
+await popular(100); // [{ id: 2, title: 'Alice Post 2' }, { id: 3, title: 'Bob Post' }]
+await popular(160); // [{ id: 3, title: 'Bob Post' }]
+
+// One of the hottest: nothing is evaluated again
 const byMinViews = db.posts
   .where(p => gt(p.views, sql.placeholder('minViews')))
   .select(p => ({ id: p.id, title: p.title }))
   .prepare<{ minViews: number }>('byMinViews');
-await byMinViews.execute({ minViews: 100 });   // [{ id: 2, title: 'Alice Post 2' }, { id: 3, title: 'Bob Post' }]
-await byMinViews.execute({ minViews: 160 });   // [{ id: 3, title: 'Bob Post' }]
-
-// PostgresClient: the ordinary builder, named on the server, cheaper to build
-MockRowCache.setEnabled(true);                                   // once at startup
-const preparedDb = new AppDatabase(client, { preparedStatements: true });
-const popular = (minViews: number) =>
-  preparedDb.posts.where(p => gt(p.views, minViews)).select(p => ({ id: p.id, title: p.title })).toList();
-await popular(100);
-await popular(160);
+await byMinViews.execute({ minViews: 100 });
+await byMinViews.execute({ minViews: 160 });
 ```
 
-Both forms send this text, with `[100]` and then `[160]` (captured on `PgClient`, which names nothing; on `PostgresClient` the second form's text is a named statement, created once per pooled connection):
+Both forms send this text, with `[100]` and then `[160]` (captured on `PgClient`, which names nothing; on `PostgresClient` it is one named statement, created once per pooled connection):
 
 ```sql
 SELECT "posts"."id" as "id", "posts"."title" as "title"
@@ -1258,10 +1339,10 @@ SELECT (SELECT count(*)::int FROM "__mb_0") AS "0", (SELECT count(*)::int FROM "
 - **Don't** batch a union whose legs declare a data-modifying CTE. **Do** run its `count()`, `firstOrDefault()` or `toList()` on its own: `addCount()` / `addFirstOrDefault()` throw before anything is sent, and an `addList()` leg makes PostgreSQL refuse the whole batch statement (0A000).
 - **Don't** expect `FutureQueryRunner.runAsync()` to be one round trip for parameterised futures, on `PgClient` or in a transaction. **Do** use `QueryBatch`, which is one statement with parameters on every client.
 - **Don't** call `runAsync([...])` without `as const`. **Do** pass the array `as const` so each result keeps its own type.
-- **Don't** put `sql.placeholder()` in a query run with `toList()`, `future()` or a batch: the statement is sent and refused (`there is no parameter $1`, or `bind message supplies … parameters` when the query binds other values), and in a batch whose later leg binds a value the placeholder silently takes that value. **Do** `prepare()` it and `execute()` it with values; in a batch, use plain values.
-- **Don't** rely on `prepare()` for logging, timeouts or named server-side statements. **Do** use the ordinary builder with the context's options when they matter; `PreparedQuery.execute()` bypasses the executor.
+- **Don't** put `sql.placeholder()` in a query run with `toList()`, `future()` or a batch: the statement is sent and refused (`there is no parameter $1`, or `bind message supplies … parameters` when the query binds other values), and in a batch whose later leg binds a value the placeholder silently takes that value. **Do** `prepare()` it and `execute()` it with values; for a future or a batch, `bind()` the prepared query.
+- **Don't** let a query you `prepare()` read the time, a flag or a request's data in its callbacks: they run once. **Do** make each value a placeholder, and prepare one query per shape.
 - **Don't** compare a placeholder with a custom-mapped column. **Do** pass the stored value yourself or use a plain value, which goes through `toDriver`.
-- **Don't** build a future or a `PreparedQuery` on `db` and execute it inside `db.transaction()`. **Do** build it from `tx`: the `db` one runs outside the transaction and misses its uncommitted rows.
+- **Don't** build a future on `db` and execute it inside `db.transaction()`, and don't `execute(values)` a `PreparedQuery` of `db` there. **Do** build the future from `tx`, and hand the prepared query the transaction: `execute(values, tx)`, `bind(values, tx)`. Otherwise they run outside the transaction and miss its uncommitted rows.
 - **Don't** batch a leg that depends on the client's own parsers for declared `timestamp` / `timestamptz` / `date` / `bytea` columns. **Do** run it on its own: in a batch those columns are restored by the default drivers' rules.
 
 ## See also

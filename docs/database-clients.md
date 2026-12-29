@@ -248,8 +248,8 @@ await db.orders
   vary per call (`IN` lists of varying length, `VALUES` lists, `LIMIT`/`OFFSET` literals) are cached
   per variant on every pooled connection: `inArrayOpt` / `inArrayPadBuckets` bound the variety of
   list texts ([Querying](./guides/querying.md)).
-- Never named, whatever the option: `PreparedQuery.execute()` (`.prepare(name)`), `db.query()`,
-  `FutureQueryRunner`'s multi-statement message, statements without parameters (simple protocol), and
+- A query of `.prepare(name)` is named like the builder's own statement (since 1.0.50; before, never).
+- Never named, whatever the option: `db.query()`, `FutureQueryRunner`'s multi-statement message, statements without parameters (simple protocol), and
   the bulk-insert legs of `insertWithChildren`, `insertBulkWithChildren` and `MutationBatch`.
 - Only `PostgresClient` honors it, and only when the postgres.js instance was not created with
   `prepare: false`.
@@ -557,7 +557,8 @@ INSERT INTO "posts" ("title", "user_id") VALUES ($1, $2) RETURNING "id" AS "id"
   sent through them afterwards throws `TransactionEndedError` (its `sql` is the refused statement)
   instead of running on the connection the transaction gave back to the pool.
 - `db.<table>` inside the callback runs on another connection, outside the transaction. So does a
-  future or `PreparedQuery` built on `db` (it is not refused).
+  future built on `db`, and a `PreparedQuery` of `db` (neither is refused): hand the latter the
+  transaction, `prepared.execute(values, tx)` (since 1.0.50).
 - `tx.transaction(…)` throws `Nested transactions are not supported`; use `tx.query('SAVEPOINT …')`.
 - `db.transaction(fn, { timeoutMs, expectedExecutionMs })`: `timeoutMs` sends
   `SET LOCAL statement_timeout = <ms>` first; `expectedExecutionMs` (default: `timeoutMs`) raises the
@@ -592,8 +593,8 @@ that succeeds.
   line only with `logParameters: true`.
 - Without `logger`, sections `error` and `warn` go to `console.error` / `console.warn`, the rest to
   `console.log`.
-- `db.query()`, `db.getClient().query()`, `PreparedQuery.execute()` and `FutureQueryRunner`'s
-  multi-statement message are never logged.
+- `db.query()`, `db.getClient().query()` and `FutureQueryRunner`'s multi-statement message are never
+  logged.
 
 Every logging and diagnostics option: [Configuration](./guides/configuration.md).
 

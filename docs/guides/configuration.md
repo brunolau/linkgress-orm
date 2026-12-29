@@ -1,8 +1,8 @@
 # Configuration and Options
 
 > **For agents:** Which setting controls a behaviour, what it defaults to, where it is set (connection, context, transaction, query, statement or process), and which value wins when several apply.
-> **Use this page when:** you turn on statement logging, failure logging or slow-statement notices; send statements named (server-side prepared); cancel statements that run too long; switch the collection strategy; bound the statement texts of list filters; tell linkgress the PostgreSQL major it may target (`serverVersion`); enable the query-build caches; read the SQL a query sends. **Look elsewhere when:** you choose how to fetch data → [Choosing the right query](../choosing-the-right-query.md); you want fewer round trips → [Batching and prepared queries](./batching-and-prepared-queries.md)
-> **Key APIs:** `QueryOptions` · `withQueryOptions()` · `withPreparedStatements()` · `withTimeout()` · `expectedExecutionTime()` · `TransactionOptions` · `LinkgressConfig` · `MockRowCache` · **Round trips:** no option adds a statement, except `withTimeout()` on `PostgresClient` (+3 per query), `TransactionOptions.timeoutMs` (+1 per transaction) and `collectionStrategy: 'temptable'` (+5 per collection on `PgClient`, up to +1 per collection on the other clients); `preparedStatements` removes postgres.js's describe exchange from the second execution of a text on a connection
+> **Use this page when:** you turn on statement logging, failure logging or slow-statement notices; send statements named (server-side prepared); cancel statements that run too long; switch the collection strategy; bound the statement texts of list filters; tell linkgress the PostgreSQL major it may target (`serverVersion`); keep the SQL of queries that come again and enable the other query-build caches; read the SQL a query sends. **Look elsewhere when:** you choose how to fetch data → [Choosing the right query](../choosing-the-right-query.md); you want fewer round trips → [Batching and prepared queries](./batching-and-prepared-queries.md)
+> **Key APIs:** `QueryOptions` · `withQueryOptions()` · `withPreparedStatements()` · `withTimeout()` · `expectedExecutionTime()` · `TransactionOptions` · `LinkgressConfig` · `StatementCache` · `MockRowCache` · **Round trips:** no option adds a statement, except `withTimeout()` on `PostgresClient` (+3 per query), `TransactionOptions.timeoutMs` (+1 per transaction) and `collectionStrategy: 'temptable'` (+5 per collection on `PgClient`, up to +1 per collection on the other clients); `preparedStatements` removes postgres.js's describe exchange from the second execution of a text on a connection
 
 ## Contents
 
@@ -18,6 +18,7 @@
 - [Choose how collections load: `collectionStrategy`](#choose-how-collections-load-collectionstrategy)
 - [Override options for one table or query](#override-options-for-one-table-or-query)
 - [Bound the statement texts of list filters: `LinkgressConfig`](#bound-the-statement-texts-of-list-filters-linkgressconfig)
+- [Build the SQL of a query once: `StatementCache`](#build-the-sql-of-a-query-once-statementcache)
 - [Cut query-build CPU: `MockRowCache`](#cut-query-build-cpu-mockrowcache)
 - [Read raw driver values or time one query](#read-raw-driver-values-or-time-one-query)
 - [See the SQL a query sends](#see-the-sql-a-query-sends)
@@ -33,7 +34,7 @@ Most settings change logging, timing, statement naming or caching, not the rows 
 
 | Need | Use | SQL shape · round trips | Avoid |
 |---|---|---|---|
-| See each statement a context sends, with parameters and duration | `logQueries`, `logParameters`, `logExecutionTime` | unchanged · +0 | expecting `db.query()`, `PreparedQuery.execute()` or `FutureQueryRunner`'s multi-statement message in the log: they bypass the executor |
+| See each statement a context sends, with parameters and duration | `logQueries`, `logParameters`, `logExecutionTime` | unchanged · +0 | expecting `db.query()` or `FutureQueryRunner`'s multi-statement message in the log: they bypass the executor |
 | Record every failed statement in production | `logFailedQueries: true`, `logQueries` off | unchanged · +0 | `logQueries: true` in production: two `'sql'` lines per statement |
 | Learn which call site ran a slow statement | `onQueryTakingTooLong` + `longRunningQueryThreshold` (default 10000 ms) | unchanged · +0 | expecting a cancellation: it is a notice after the statement finished |
 | Give one known-slow query a larger budget | `.expectedExecutionTime(ms)`; for a transaction `{ expectedExecutionMs }` | unchanged · +0 | raising `longRunningQueryThreshold` for every query |
@@ -43,7 +44,7 @@ Most settings change logging, timing, statement naming or caching, not the rows 
 | Fewer distinct statement texts for list filters of varying length | `inArrayOpt()` (or plain `inArray` under `LinkgressConfig.inArrayUsesOpt`), tuned by `LinkgressConfig.inArrayOptThreshold` and `inArrayPadBuckets`; `eqAny()` for one text at every length | `IN ($1, …)` up to the threshold (default 8), `= ANY($1::type[])` above it · +0 | per-context values: these are process-wide |
 | A list of composite keys written as `or(...keys.map(k => and(eq(…), eq(…))))` | nothing: past the threshold such an `or()` binds one array per column (`LinkgressConfig.orUsesOpt`, on by default since 1.0.34) | `(a, b) IN (SELECT … FROM unnest($1::ta[], $2::tb[]))` · 1 parameter per column instead of 1 per value · +0 | turning it off to keep the arms: 40 000 two-column keys are 80 000 parameters, a statement no driver sends |
 | Objects of more than 50 keys (collection items, `jsonBuildObject()`) as ONE constructor on PostgreSQL 16+ | `LinkgressConfig.serverVersion = 16` or more, or `await LinkgressConfig.detectServerVersion(client)` at boot (since 1.0.43) | `JSON_OBJECT('k' VALUE v, … RETURNING json)` instead of `(SELECT row_to_json(r.*) FROM (SELECT …) r)` · +0 (+1 statement once, for `detectServerVersion`) | a value above the oldest server the process talks to: PostgreSQL 15 cannot parse the constructor |
-| Cut CPU spent building queries | `MockRowCache.setEnabled(true)` | identical SQL · +0 | processes that build mostly one-off query shapes |
+| Cut CPU spent building queries | `StatementCache.setEnabled(true)` (since 1.0.50) and `MockRowCache.setEnabled(true)`, both once at boot | identical SQL · +0 | processes that build mostly one-off query shapes |
 | Find where one query's time goes | `traceTime: true` plus an executor duty | unchanged · +0 | `traceTime` alone: prints nothing |
 | Raw driver values for an export | `disableMappers: true` or `rawResult: true`, plus an executor duty | unchanged · +0 | typed application code: `rawResult` keeps the mapped TypeScript type |
 | The SQL of a query without running it | `future().getSql()`, `toSql()`, `toStatement()` | 0 statements | `logQueries` for this: it shows statements only as they run |
@@ -57,7 +58,7 @@ Most settings change logging, timing, statement naming or caching, not the rows 
 | Transaction | `db.transaction(fn, { timeoutMs, expectedExecutionMs })`: `TransactionOptions` | every statement of that transaction |
 | Query | `withQueryOptions()` (tables), `withPreparedStatements()`, `withTimeout()`, `expectedExecutionTime()` | the derived table, or the one builder |
 | Statement | `new QueryBatch().withPreparedStatements(bool)`; `insertFrom(source, map, { expectedErrorCodes })`; `client.query(text, params, { timeoutMs, prepare })` | one statement |
-| Process | `LinkgressConfig`, `MockRowCache.setEnabled()` | every context in the process; the last write wins |
+| Process | `LinkgressConfig`, `StatementCache.setEnabled()`, `MockRowCache.setEnabled()` | every context in the process; the last write wins |
 
 For each statement the first match in this order wins: the per-call value, the query's override, the
 transaction, the context option, the connection, the library default (for the named-statement flag the
@@ -184,7 +185,7 @@ The logger is called four times for this one statement:
 > sent, so counting those lines counts its round trips; the statements listed below are not among them.
 
 > **Pitfall:** never logged, because they do not go through the executor: `db.query()` and
-> `client.query()`, `PreparedQuery.execute()`, `FutureQueryRunner.runAsync()`'s multi-statement
+> `client.query()`, `FutureQueryRunner.runAsync()`'s multi-statement
 > message, statements on a `connect()` lease, the `BEGIN` / `COMMIT` of `db.transaction()`, the
 > `begin` / `SET LOCAL` / `commit` that `PostgresClient` wraps around `.withTimeout()` (inside a
 > transaction: `SHOW statement_timeout`, `SET LOCAL` and the restoring `SET LOCAL`), the `SET LOCAL` of
@@ -319,13 +320,12 @@ transaction's `expectedExecutionMs` (which defaults to the transaction's `timeou
 `longRunningQueryThreshold`, else 10000 ms. `expectedExecutionTime()` exists on tables and on the
 select, join, grouped, union and CTE-rooted builders.
 
-> **Efficiency:** while the callback is set, a stack is captured for every statement (about 1 ms per 50
-> statements at depth 50 on a deep async chain); the string is formatted only for a slow one. Lower
-> `slowQueryStackTraceLimit` on hot paths.
+> **Efficiency:** while the callback is set, a stack is captured for every statement; the string is formatted only
+> for a slow one. Measured 25 frames deep: about 1 µs per statement on Bun (0.2 µs in a compiled program) and 7 µs on
+> Node.js, where a lower `slowQueryStackTraceLimit` helps: 2.7 µs with `10`.
 
-> **Pitfall:** only statements that go through the executor are timed: `db.query()`,
-> `PreparedQuery.execute()` and `FutureQueryRunner`'s multi-statement message are not. An error thrown
-> by the callback is swallowed.
+> **Pitfall:** only statements that go through the executor are timed: `db.query()` and
+> `FutureQueryRunner`'s multi-statement message are not. An error thrown by the callback is swallowed.
 
 ## Cancel statements that run too long: `withTimeout()` and `statement_timeout`
 
@@ -461,9 +461,9 @@ holds this text once, besides postgres.js's own named statements.
 
 > **Pitfall:** `.prepare('name')` with `sql.placeholder()` is a different thing: a client-side query
 > object built once and executed with new values ([Batching and prepared queries](./batching-and-prepared-queries.md)).
-> The two do not combine: `PreparedQuery.execute()` bypasses the executor, so its statement is always
-> sent unnamed, even on a `preparedStatements: true` context. Which one a hot path should use depends on the client:
-> [Run one query shape many times](./batching-and-prepared-queries.md#run-one-query-shape-many-times-pick-the-tool-by-client).
+> It saves the build in your process, `preparedStatements` the parse on the server, and they go together: on a
+> `preparedStatements: true` context its statement is sent named (since 1.0.50). Which one a hot path needs:
+> [Run one query shape many times](./batching-and-prepared-queries.md#run-one-query-shape-many-times-pick-the-tool).
 
 ### Opt one query in or out: `withPreparedStatements()`
 
@@ -539,8 +539,8 @@ statement is one more cached plan on every pooled connection.
 - `insertWithChildren`, `insertBulkWithChildren` and the fused `MutationBatch` statement: their text
   embeds a per-call `VALUES` list, so a named statement would be created per variant and never reused.
 - Statements without parameters: postgres.js sends them over the simple protocol (verified).
-- Paths that bypass the executor: `PreparedQuery.execute()`, `db.query()`, `FutureQueryRunner`'s
-  multi-statement message. A `QueryBatch` and `future().execute()` do go through it and are named.
+- Paths that bypass the executor: `db.query()`, `FutureQueryRunner`'s multi-statement message. A
+  `QueryBatch`, `future().execute()` and a `prepare()`d query do go through it and are named.
 
 ### Measure before turning it on
 
@@ -849,6 +849,81 @@ WHERE "users"."username" = $1
 > Set it before queries are built: a `.prepare()`d query keeps the text it was built with (the lateral strategy's SQL
 > cache keys on the setting).
 
+## Build the SQL of a query once: `StatementCache`
+
+A program runs a limited number of different queries, each of them many times with other values. With this cache (since
+1.0.50) linkgress puts the SQL of each one together once: a query that differs from an earlier one in its values only is
+sent with the SQL kept from that one, and values of its own. One switch for the process, off by default:
+
+```ts
+import { and, eq, gte, MockRowCache, StatementCache } from 'linkgress-orm';
+
+StatementCache.setEnabled(true); // once at boot
+MockRowCache.setEnabled(true);   // goes with it: what is still built for every call gets cheaper, see the next section
+
+const popular = (author: string, minViews: number) => db.posts
+  .where(p => and(eq(p.user!.username, author), gte(p.views, minViews)))
+  .select(p => ({ title: p.title, views: p.views }))
+  .orderBy(p => [[p.views, 'DESC']])
+  .toList();
+
+await popular('alice', 100); // builds the SQL and keeps it
+await popular('bob', 150);   // the same text, with ['bob', 150]
+
+StatementCache.diagnostics();
+// { enabled: true, statements: 1, bytes: 1081, maxBytes: 67108864, hits: 1, misses: 1, unkept: 0, refused: {} }
+```
+
+```sql
+SELECT "posts"."title" as "title", "posts"."views" as "views"
+FROM "posts"
+INNER JOIN "users" AS "user" ON "posts"."user_id" = "user"."id"
+WHERE ("user"."username" = $1 AND "posts"."views" >= $2)
+ORDER BY "views" DESC
+-- params: ["alice", 100], then ["bob", 150]
+```
+
+The code that runs a query stays as it is, and so do the SQL, the parameters and the rows:
+
+- **Your callbacks run for every call.** What they read (an argument, the current time) is this call's, and an `if` that
+  adds a filter gives another query. Nothing is frozen, unlike in a
+  [`prepare()`d query](./batching-and-prepared-queries.md#know-which-values-stay-fixed).
+- **A query is recognised by everything its SQL is made of**: tables, columns, operators, the text of `sql` templates,
+  joins, order, `limit()`, the context's options. Two queries that render different SQL are never taken for one another.
+  A part that cannot say what it renders makes the query be built as always, and `diagnostics().refused` counts it.
+- **A setting that changes the SQL** (`LinkgressConfig`) drops what was kept.
+
+| Statement | With the cache on |
+|---|---|
+| Reads: `toList()`, `first()`, `firstOrDefault()`, `count()`, `exists()`, `countOver()`, futures, the legs of a `QueryBatch` and the batch's own text, grouped queries, unions, CTE- and set-rooted queries, the body of a CTE | kept |
+| `sum()`, `min()`, `max()` of a whole query; `collectionStrategy: 'temptable'`; a grouped query joined to another one; inserts, updates, upserts, deletes and `MutationBatch` | built every time |
+| A few parts of a read: a condition class of your own (`extends WhereCondition`), an `or()` of keys long enough to be bound as arrays (`orUsesOpt`), an array among the selected values, `selectMany()` of a projected collection, a CTE that reads what another one writes | built every time, counted in `refused` |
+
+| `diagnostics()` | |
+|---|---|
+| `statements`, `bytes`, `maxBytes` | what is kept, and about how much memory it takes. At 64 MB everything is dropped and collected anew |
+| `hits`, `misses` | queries sent with kept SQL, and queries whose SQL was built. A query that gets the same value for two of its parameters is told apart from one that gets two values, so it is a miss of its own, once |
+| `unkept` | misses whose SQL was not kept: over 1,000 values, or a condition that binds none of its values (`inArray()` of an empty list renders `1=0`) |
+| `refused` | queries that are always built, by reason |
+
+> **Efficiency:** the cache takes away client CPU, never a round trip or database time. Measured with a client that
+> answers at once, over 48 kinds of reads and with `MockRowCache` on in both runs, the time per read fell by 46 % on
+> average on Bun 1.5 and by 32 % on Node.js 26. Queries with nested collections gain the most, up to 78 %. What the
+> cache does not keep took as long as before ([changelog](https://github.com/brunolau/linkgress-orm/blob/main/changelog/v1.0.50.md)).
+
+> **Pitfall:** what is written into the text and not bound makes another statement for each value: `limit()` and
+> `offset()`, `sql.raw()`, an `inArray()` list of another length. `page(1)`, `page(2)`, `page(1)` with `limit(n)` kept two
+> statements (one hit); `inArray()` lists of 1, 2 and 3 ids three, and `eqAny()` one for all of them (captured). It is the
+> same advice as for [named statements](#send-statements-named-on-the-server-preparedstatements): use `eqAny()` for lists
+> of any length.
+
+> **Pitfall:** a kept statement holds the `mapWith()` functions of the query it was built for, with what they close over.
+> A mapper that closes over a large object keeps one such object per statement.
+
+**In a test suite**, let the cache check itself: `StatementCache.setVerifying(true)` builds every statement anyway and
+throws `StatementCache: the kept SQL is not the SQL of this query.` when the kept one is another. `reset()` drops
+everything and restores the default state, off.
+
 ## Cut query-build CPU: `MockRowCache`
 
 Building a query (the mock rows a selector lambda walks, the navigation-path search behind them, the
@@ -945,7 +1020,7 @@ WHERE "posts"."id" = $1
 `Total: …ms`, `Query Build: …ms`, `Query Execution: …ms`, `Result Processing: …ms` and `Rows: 1`, then
 `[Detailed Trace]` with one line per operation that took over 0.1 ms; on the harness that was one line,
 `[queryExecution] executeQuery: 0.30ms ({"rowCount":"pending"})` (eight messages in all; the detailed
-part varies with timing). Use it to decide whether time goes to building (→ `MockRowCache`), to the
+part varies with timing). Use it to decide whether time goes to building (→ `StatementCache`, `MockRowCache`), to the
 database, or to result processing (→ `disableMappers` for an export). `TimeTracer`, `QueryTimeTrace`
 and `TimeTraceEntry` are exported for the same data.
 
@@ -1011,6 +1086,7 @@ const prod = new AppDatabase(client, {
 **Hot OLTP path on postgres.js** with stable statement texts:
 
 ```ts
+StatementCache.setEnabled(true);
 MockRowCache.setEnabled(true);
 LinkgressConfig.configure({ inArrayPadBuckets: [1, 2, 8], inArrayUsesOpt: true });
 
@@ -1094,9 +1170,9 @@ await countingDb.users.select(u => ({ id: u.id, posts: u.posts!.select(p => ({ t
   `expectedExecutionTime()`, `withQueryOptions()` with a duty) into a `QueryBatch` with plain legs →
   **Do** start every leg from one derived table, or set the policy on the context or the transaction.
   The batch throws before sending anything.
-- **Don't** expect a `.prepare()`d query to be named under `preparedStatements: true` → **Do** use the
-  ordinary builder when you want a server-side prepared statement. `PreparedQuery.execute()` bypasses the
-  executor: never named, never logged, no timeout.
+- **Don't** expect `.prepare()` alone to name a statement on the server → **Do** set
+  `preparedStatements: true` on the context (`PostgresClient`), or `.withPreparedStatements(true)` before
+  `.prepare()`.
 - **Don't** expect `db.query()` to be logged, timed or named → **Do** use the builders for ordinary reads
   and writes; keep `db.query()` for statements they do not cover (`EXPLAIN`, `SET TRANSACTION`,
   `SAVEPOINT`).
