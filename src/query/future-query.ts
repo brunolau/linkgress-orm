@@ -371,6 +371,8 @@ export class FutureQuery<TResult> {
   readonly _mode: 'list' | 'single' | 'count';
   /** @internal Populated by the query builder for QueryBatch support */
   _batchMeta?: FutureBatchMeta;
+  /** Whether its SQL is that of a prepared query, which comes again. @internal */
+  _prepared?: boolean;
 
   constructor(
     sql: string,
@@ -442,6 +444,8 @@ export class FutureSingleQuery<TResult> {
   readonly _mode: 'single' = 'single';
   /** @internal Populated by the query builder for QueryBatch support */
   _batchMeta?: FutureBatchMeta;
+  /** Whether its SQL is that of a prepared query, which comes again. @internal */
+  _prepared?: boolean;
 
   constructor(
     sql: string,

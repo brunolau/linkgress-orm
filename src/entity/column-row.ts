@@ -1,4 +1,5 @@
 import type { DbColumn, ExtractDbColumnKeys, ExtractDbColumns } from './db-column';
+import { RowOnDemand } from '../query/row-on-demand';
 
 /**
  * A column-only row of an entity: one column ref per mapped property, rendering qualified by an explicit
@@ -27,31 +28,75 @@ interface ColumnRowSchema {
  * @internal
  */
 export function createColumnRow<TEntity = any>(schema: ColumnRowSchema, alias: string | null, usage: string, chainId?: number): ColumnRow<TEntity> {
-  const row: any = {};
+  return new Proxy({}, new ColumnRowOnDemand(schema, alias, usage, chainId)) as ColumnRow<TEntity>;
+}
 
-  for (const [propName, colBuilder] of Object.entries(schema.columns)) {
-    const config = (colBuilder as any).build();
-    // Key order as the upsert / bulk-update proxies always built it (nothing may depend on it, but a
-    // refactor is no place to find out)
-    const ref: Record<string, unknown> = alias !== null
-      ? { __fieldName: propName, __dbColumnName: config.name, __tableAlias: alias, __mapper: config.mapper, __sqlType: config.type }
-      : { __fieldName: propName, __dbColumnName: config.name, __mapper: config.mapper, __sqlType: config.type };
+/** Reads the refs a column row has handed out, by property name (see {@link handedOutBy}). */
+const COLUMN_ROW_REFS = Symbol('linkgress.columnRowRefs');
 
-    if (chainId !== undefined) {
-      ref.__chainId = chainId;
+/** Whether `ref` is a column ref `row` — a {@link createColumnRow} — handed out: the same object, not an equal one. @internal */
+export function handedOutBy(row: any, ref: any): boolean {
+  return (row[COLUMN_ROW_REFS] as Map<string, unknown>).get(ref.__fieldName) === ref;
+}
+
+/** A {@link createColumnRow}: a column's ref is built when it is read. */
+class ColumnRowOnDemand extends RowOnDemand {
+  private readonly refs = new Map<string, unknown>();
+
+  constructor(
+    private readonly schema: ColumnRowSchema,
+    private readonly alias: string | null,
+    private readonly usage: string,
+    private readonly chainId: number | undefined
+  ) {
+    super();
+  }
+
+  protected holds(name: string | symbol): boolean {
+    return name === COLUMN_ROW_REFS || Object.prototype.hasOwnProperty.call(this.schema.columns, name)
+      || Object.prototype.hasOwnProperty.call(this.schema.relations, name);
+  }
+
+  protected read(name: any): unknown {
+    return name === COLUMN_ROW_REFS
+      ? this.refs
+      : Object.prototype.hasOwnProperty.call(this.schema.columns, name) ? this.refOf(name) : this.refuse(name);
+  }
+
+  protected define(row: any): void {
+    for (const propName of Object.keys(this.schema.columns)) {
+      Object.defineProperty(row, propName, { get: () => this.refOf(propName), enumerable: true });
     }
 
-    Object.defineProperty(row, propName, { get: () => ref, enumerable: true });
+    for (const relName of Object.keys(this.schema.relations)) {
+      Object.defineProperty(row, relName, { get: () => this.refuse(relName), enumerable: false });
+    }
+
+    Object.defineProperty(row, COLUMN_ROW_REFS, { value: this.refs, enumerable: false });
   }
 
-  for (const relName of Object.keys(schema.relations)) {
-    Object.defineProperty(row, relName, {
-      get: () => {
-        throw new Error(`${usage}: navigation "${relName}" is not available — only the row's own columns are in scope`);
-      },
-      enumerable: false,
-    });
+  private refuse(relName: string): never {
+    throw new Error(`${this.usage}: navigation "${relName}" is not available — only the row's own columns are in scope`);
   }
 
-  return row as ColumnRow<TEntity>;
+  private refOf(propName: string): unknown {
+    let ref = this.refs.get(propName) as Record<string, unknown> | undefined;
+
+    if (ref === undefined) {
+      const config = (this.schema.columns[propName] as any).build();
+      // Key order as the upsert / bulk-update proxies always built it (nothing may depend on it, but a
+      // refactor is no place to find out)
+      ref = this.alias !== null
+        ? { __fieldName: propName, __dbColumnName: config.name, __tableAlias: this.alias, __mapper: config.mapper, __sqlType: config.type }
+        : { __fieldName: propName, __dbColumnName: config.name, __mapper: config.mapper, __sqlType: config.type };
+
+      if (this.chainId !== undefined) {
+        ref.__chainId = this.chainId;
+      }
+
+      this.refs.set(propName, ref);
+    }
+
+    return ref;
+  }
 }

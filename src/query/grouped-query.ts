@@ -19,12 +19,19 @@ import {
   getTargetSchemaForRelation,
   mapAggregatedItems,
   projectionLiteralSql,
+  writeLateralSetsShape,
+  writeManualJoinsShape,
+  writeValueShape,
 } from './query-builder';
 import { DbCte, isCte, projectedValueRef } from './cte-builder';
 import { assertStatementLevelCtes, cteDeclarationAt, declareStatementCtes, isStatementCte, withCteDependencies } from './cte-builder';
 import { formatJoinValue, NavigationAliasPlan } from './join-utils';
 import { GroupedKeyColumns } from './grouped-key-columns';
-import { agg, AggregateFragment, projectedValueRoot, scalarSubqueryRead, selectorProjectingConditions } from './sql-functions';
+import { agg, AggregateFragment, projectedValueRoot, ROW_ON_DEMAND, scalarSubqueryRead, selectorProjectingConditions } from './sql-functions';
+import { StatementCache } from './statement-cache';
+import { NO_NESTED_PATHS, once, SharedSelection } from './statement-shape';
+import { RowOnDemand } from './row-on-demand';
+import type { StatementShape } from './statement-shape';
 import { lateralSetJoinsSql, lateralSetRefs } from './set-returning';
 import type { LateralSetJoin } from './set-returning';
 import { flatRowBatchMeta, FutureCountQuery, FutureQuery, FutureSingleQuery, isCustomReadMapper } from './future-query';
@@ -32,6 +39,133 @@ import type { BatchFieldDelivery, FutureBatchMeta } from './future-query';
 import { forResultSet, readersForResultSet, readerThrough, valuesAt } from './shared-values';
 import { getQualifiedTableName } from './sql-utils';
 import { needsClientParse } from '../database/typed-text';
+
+/**
+ * The row a grouped query's selectors read: the columns and navigations of its table, and the columns of every table
+ * joined by hand under the join's alias. Each is built when it is read, and all of them are own members of the row.
+ */
+class GroupedSourceRow extends RowOnDemand {
+  private readonly columnNames: ReadonlyMap<string, string>;
+  private readonly refs = new Map<string, unknown>();
+  private readonly joined = new Map<string, unknown>();
+
+  constructor(
+    private readonly schema: TableSchema,
+    private readonly schemaRegistry: Map<string, TableSchema> | undefined,
+    joins: readonly ManualJoinDefinition[]
+  ) {
+    super();
+    this.columnNames = getColumnNameMapForSchema(schema);
+
+    for (const join of joins) {
+      if (!(join as any).isSubquery && join.schema) {
+        this.joined.set(join.alias, new Proxy({}, new JoinedColumns(join.schema, join.alias)));
+      }
+    }
+  }
+
+  protected holds(name: any): boolean {
+    return this.columnNames.has(name) || Object.prototype.hasOwnProperty.call(this.schema.relations, name) || this.joined.has(name);
+  }
+
+  protected read(name: string): unknown {
+    const dbColumnName = this.columnNames.get(name);
+
+    if (dbColumnName === undefined) {
+      return this.joined.get(name) ?? this.navigation(name, this.schema.relations[name]);
+    }
+
+    let ref = this.refs.get(name);
+
+    if (ref === undefined) {
+      ref = {
+        __fieldName: name,
+        __dbColumnName: dbColumnName,
+        __tableAlias: this.schema.name,
+        __mapper: getSchemaColumnMeta(this.schema).get(name)?.mapper,
+      };
+      this.refs.set(name, ref);
+    }
+
+    return ref;
+  }
+
+  protected define(row: any): void {
+    for (const name of this.columnNames.keys()) {
+      Object.defineProperty(row, name, { get: () => this.read(name), enumerable: true, configurable: true });
+    }
+
+    for (const [name, relation] of getRelationEntriesForSchema(this.schema)) {
+      Object.defineProperty(row, name, { get: () => this.navigation(name, relation), enumerable: true, configurable: true });
+    }
+
+    for (const [alias, columns] of this.joined) {
+      Object.defineProperty(row, alias, { value: columns, writable: true, enumerable: true, configurable: true });
+    }
+  }
+
+  private navigation(name: string, relation: any): unknown {
+    const target = this.schemaRegistry?.get(relation.targetTable) ?? getTargetSchemaForRelation(this.schema, name, relation);
+
+    if (relation.type === 'many') {
+      return new CollectionQueryBuilder(
+        name,
+        relation.targetTable,
+        relation.foreignKey || relation.foreignKeys?.[0] || '',
+        this.schema.name,
+        target,
+        this.schemaRegistry,
+        undefined,
+        relation.foreignKeys,  // Propagate composite FK / literal predicates
+        relation.matches
+      );
+    }
+
+    return new ReferenceQueryBuilder(
+      name,
+      relation.targetTable,
+      relation.foreignKeys || [relation.foreignKey || ''],
+      relation.matches || [],
+      relation.isMandatory ?? false,
+      target,
+      this.schemaRegistry,
+      [],
+      this.schema.name
+    ).createMockTargetRow();
+  }
+}
+
+/** The columns of a table joined by hand, under the join's alias (see {@link GroupedSourceRow}). */
+class JoinedColumns extends RowOnDemand {
+  private readonly columnNames: ReadonlyMap<string, string>;
+  private readonly refs = new Map<string, unknown>();
+
+  constructor(schema: TableSchema, private readonly alias: string) {
+    super();
+    this.columnNames = getColumnNameMapForSchema(schema);
+  }
+
+  protected holds(name: any): boolean {
+    return this.columnNames.has(name);
+  }
+
+  protected read(name: string): unknown {
+    let ref = this.refs.get(name);
+
+    if (ref === undefined) {
+      ref = { __fieldName: name, __dbColumnName: this.columnNames.get(name), __tableAlias: this.alias };
+      this.refs.set(name, ref);
+    }
+
+    return ref;
+  }
+
+  protected define(row: any): void {
+    for (const name of this.columnNames.keys()) {
+      Object.defineProperty(row, name, { get: () => this.read(name), enumerable: true, configurable: true });
+    }
+  }
+}
 
 /**
  * Query context for tracking CTEs and parameters
@@ -640,7 +774,7 @@ export class GroupedSelectQueryBuilder<TSelection, TOriginalRow, TGroupingKey> {
    * Execute query and return results
    */
   async toList(): Promise<ResolveFieldRefs<TSelection>[]> {
-    const { sql, params } = this.buildQuery(this.newQueryContext());
+    const { sql, params } = this.buildStatement(this.newQueryContext());
 
     // Execute using executor if available, otherwise use client directly
     const result = this.executor
@@ -699,8 +833,7 @@ export class GroupedSelectQueryBuilder<TSelection, TOriginalRow, TGroupingKey> {
     const mockResult = this.resultSelector(mockGroup);
 
     // Also get the original selection to track field origins for mapper lookup
-    const mockRow = this.createMockRow();
-    const mockOriginalSelection = this.originalSelector(mockRow);
+    const mockOriginalSelection = this.originalSelection();
 
     // Build column metadata cache from schema for mapper lookup
     const columnMetadataCache = this.projectionMappers(mockResult as object);
@@ -885,8 +1018,7 @@ export class GroupedSelectQueryBuilder<TSelection, TOriginalRow, TGroupingKey> {
     const mockResult = this.resultSelector(mockGroup);
 
     // Get original selection to map field names back to schema columns
-    const mockRow = this.createMockRow();
-    const mockOriginalSelection = this.originalSelector(mockRow);
+    const mockOriginalSelection = this.originalSelection();
 
     // Build enhanced metadata with mappers
     const enhancedMetadata: Record<string, any> = {};
@@ -974,7 +1106,7 @@ export class GroupedSelectQueryBuilder<TSelection, TOriginalRow, TGroupingKey> {
    * batch.getList(perTeamKey); // { teamId: number; tasks: number; points: number }[]
    */
   future(): FutureQuery<ResolveFieldRefs<TSelection>> {
-    const { sql, params } = this.buildQuery(this.newQueryContext());
+    const { sql, params } = this.buildStatement(this.newQueryContext());
     const readers = this.buildFieldReaders();
 
     const future = new FutureQuery<ResolveFieldRefs<TSelection>>(
@@ -1000,7 +1132,7 @@ export class GroupedSelectQueryBuilder<TSelection, TOriginalRow, TGroupingKey> {
 
     let built: { sql: string; params: any[] };
     try {
-      built = this.buildQuery(this.newQueryContext());
+      built = this.buildStatement(this.newQueryContext());
     } finally {
       this.limitValue = originalLimit;
     }
@@ -1031,7 +1163,7 @@ export class GroupedSelectQueryBuilder<TSelection, TOriginalRow, TGroupingKey> {
 
     let built: { sql: string; params: any[] };
     try {
-      built = this.buildQuery(this.newQueryContext());
+      built = this.buildStatement(this.newQueryContext());
     } finally {
       this.orderByFields = orderByFields;
       this.limitValue = limitValue;
@@ -1063,7 +1195,7 @@ export class GroupedSelectQueryBuilder<TSelection, TOriginalRow, TGroupingKey> {
    */
   buildJsonDeliveries(): Array<[string, BatchFieldDelivery | undefined]> {
     const mockResult = this.resultSelector(this.createMockGroupedItem()) as object;
-    const mockOriginalSelection = this.originalSelector(this.createMockRow());
+    const mockOriginalSelection = this.originalSelection();
     const customOids = this.client.customParsedTypeOids();
 
     return Object.entries(mockResult).map(([key, value]): [string, BatchFieldDelivery | undefined] => [
@@ -1107,6 +1239,7 @@ export class GroupedSelectQueryBuilder<TSelection, TOriginalRow, TGroupingKey> {
   asSubquery<TMode extends 'scalar' | 'array' | 'table' = 'table'>(
     mode: TMode = 'table' as TMode
   ): Subquery<TMode extends 'scalar' ? ResolveFieldRefs<TSelection> : TMode extends 'array' ? ResolveFieldRefs<TSelection>[] : ResolveFieldRefs<TSelection>, TMode> {
+    const state = new SharedSelection(() => this.evaluate());
     const sqlBuilder = (outerContext: SqlBuildContext & { tableAlias?: string }): string => {
       const context: QueryContext = {
         ctes: new Map(),
@@ -1123,18 +1256,27 @@ export class GroupedSelectQueryBuilder<TSelection, TOriginalRow, TGroupingKey> {
         typedLiterals: true,
       };
 
-      const { sql } = this.buildQuery(context);
+      const { sql } = this.buildQuery(context, state.take());
       outerContext.paramCounter = context.paramCounter;
 
       return sql;
     };
 
     // Get selection metadata with mappers for table subqueries
-    const selectionMetadata = mode === 'table' ? this.getSelectionMetadata() : undefined;
+    const selectionMetadata = mode === 'table' ? once(() => this.getSelectionMetadata()) : undefined;
     // A scalar subquery of one key or aggregate reads like it (see scalarSubqueryRead)
-    const scalarRead = mode === 'scalar' ? scalarSubqueryRead(this.getSelectionMetadata()) : undefined;
+    const scalarRead = mode === 'scalar' ? once(() => scalarSubqueryRead(this.getSelectionMetadata())) : undefined;
 
-    return new Subquery(sqlBuilder, mode, selectionMetadata, undefined, scalarRead) as any;
+    const subquery = new Subquery(sqlBuilder, mode, selectionMetadata, undefined, scalarRead) as any;
+    subquery._shapeWriter = (shape: StatementShape): void => {
+      const typedConstants = shape.typedConstants;
+      shape.typedConstants = true;
+      shape.atom(this.client.supportsBinaryArrayResults());
+      this._writeShape(shape, state.read());
+      shape.typedConstants = typedConstants;
+    };
+
+    return subquery;
   }
 
   /**
@@ -1143,6 +1285,16 @@ export class GroupedSelectQueryBuilder<TSelection, TOriginalRow, TGroupingKey> {
    */
   buildCteQuery(queryContext: QueryContext): { sql: string; params: any[] } {
     return this.buildQuery(queryContext);
+  }
+
+  /** {@link buildCteQuery} through `bodySql`, which keeps it (see DbCteBuilder.with). @internal */
+  _buildCteBodySql(
+    queryContext: QueryContext,
+    bodySql: (table: object, writeQuery: (shape: StatementShape) => void, build: () => { sql: string }) => string
+  ): string {
+    const state = this.evaluate();
+
+    return bodySql(this.schema, shape => this._writeShape(shape, state), () => this.buildQuery(queryContext, state));
   }
 
   /**
@@ -1333,10 +1485,111 @@ export class GroupedSelectQueryBuilder<TSelection, TOriginalRow, TGroupingKey> {
    * With optimization:
    *   SELECT "alias" FROM (SELECT complex_expr as "alias" FROM table) q1 GROUP BY "alias"
    */
-  private buildQuery(context: QueryContext): { sql: string; params: any[] } {
+  private buildQuery(context: QueryContext, state: GroupedBuildState = this.evaluate()): { sql: string; params: any[] } {
+    const { mockOriginalSelection, mockGroupingKey, havingCond, aggregateArguments, rowOperands } = state;
+
+    // Check if we have SqlFragment expressions in the grouping key
+    // If so, we'll use the subquery wrapping optimization
+    const hasSqlFragmentInGroupBy = Object.values(mockGroupingKey as object).some(
+      value => value instanceof WhereConditionBase
+    );
+
+    return this.withNavigationPlan(
+      [mockOriginalSelection, mockGroupingKey, ...aggregateArguments.values(), ...rowOperands, ...lateralSetRefs(this.lateralSets)],
+      havingCond,
+      () => this.buildQueryBody(context, state, hasSqlFragmentInGroupBy)
+    );
+  }
+
+  /** The statement this query runs, from the kept SQL when a query of the same shape was built before (see StatementCache). */
+  private buildStatement(context: QueryContext): { sql: string; params: any[] } {
+    if (!StatementCache.isEnabled()) {
+      return this.buildQuery(context);
+    }
+
+    const state = this.evaluate();
+
+    return StatementCache.statement(this.schema, shape => {
+      shape.atom(context.useJsonArrayAggregation);
+      shape.atom(context.jsonArrayProjection);
+      this._writeShape(shape, state);
+    }, () => ({ ...this.buildQuery(context, state), nestedPaths: NO_NESTED_PATHS }));
+  }
+
+  /** Writes down what this query renders, see StatementShape. @internal */
+  _writeShape(shape: StatementShape, state: GroupedBuildState): void {
+    shape.atom(GroupedSelectQueryBuilder);
+    shape.atom(this.schema);
+    shape.atom(this.schemaRegistry);
+    shape.chain(this.chainId);
+    shape.atom(this.limitValue);
+    shape.atom(this.offsetValue);
+    writeManualJoinsShape(shape, this.manualJoins);
+    writeLateralSetsShape(shape, this.lateralSets);
+
+    if (this.whereCond) {
+      shape.node(this.whereCond);
+    } else {
+      shape.atom('§all');
+    }
+
+    shape.atom(this.orderByFields.length);
+
+    for (const { field, direction, aliased } of this.orderByFields) {
+      shape.atom(field);
+      shape.atom(direction);
+      shape.atom(aliased);
+    }
+
+    // The row the groups are made of decides joins only
+    if ((this.originalSelector as any)[ROW_ON_DEMAND] !== undefined) {
+      shape.atom('§whole row');
+    } else {
+      shape.unbound(() => writeValueShape(shape, state.mockOriginalSelection));
+    }
+
+    const evaluated = new Map<unknown, unknown>();
+    const argumentOf = (aggregate: AggregateFieldRef): unknown => {
+      if (state.aggregateArguments.has(aggregate)) {
+        return state.aggregateArguments.get(aggregate);
+      }
+
+      if (!evaluated.has(aggregate)) {
+        evaluated.set(aggregate, aggregate.__aggregateSelector?.(state.mockOriginalSelection));
+      }
+
+      return evaluated.get(aggregate);
+    };
+
+    shape.grouped(argumentOf, () => {
+      for (const [key, value] of Object.entries(state.mockGroupingKey as object)) {
+        shape.atom(key);
+        shape.key(value);
+      }
+
+      shape.atom(state.rowOperands.size);
+
+      for (const operand of state.rowOperands) {
+        shape.first(operand as object);
+      }
+
+      for (const [alias, value] of Object.entries(state.mockResult as object)) {
+        shape.atom(alias);
+        writeValueShape(shape, value);
+      }
+
+      if (state.havingCond) {
+        shape.node(state.havingCond);
+      } else {
+        shape.atom('§all');
+      }
+    });
+  }
+
+  /** The selectors of the query, evaluated for one build. */
+  private evaluate(): GroupedBuildState {
     // Create mocks for evaluation
-    const mockRow = this.createMockRow();
-    const mockOriginalSelection = this.originalSelector(mockRow);
+    const mockOriginalSelection = this.originalSelection();
     const mockGroupingKey = this.groupingKeySelector(mockOriginalSelection as TOriginalRow);
 
     // Create mock grouped item using the SAME grouping key (not a fresh one)
@@ -1372,19 +1625,7 @@ export class GroupedSelectQueryBuilder<TSelection, TOriginalRow, TGroupingKey> {
       collectAggregate(ref);
     }
 
-    // Check if we have SqlFragment expressions in the grouping key
-    // If so, we'll use the subquery wrapping optimization
-    const hasSqlFragmentInGroupBy = Object.values(mockGroupingKey as object).some(
-      value => value instanceof WhereConditionBase
-    );
-
-    const state: GroupedBuildState = { mockOriginalSelection, mockGroupingKey, mockResult, havingCond, aggregateArguments, rowOperands };
-
-    return this.withNavigationPlan(
-      [mockOriginalSelection, mockGroupingKey, ...aggregateArguments.values(), ...rowOperands, ...lateralSetRefs(this.lateralSets)],
-      havingCond,
-      () => this.buildQueryBody(context, state, hasSqlFragmentInGroupBy)
-    );
+    return { mockOriginalSelection, mockGroupingKey, mockResult, havingCond, aggregateArguments, rowOperands };
   }
 
   /**
@@ -2046,133 +2287,21 @@ export class GroupedSelectQueryBuilder<TSelection, TOriginalRow, TGroupingKey> {
    * Create mock row for the original table
    */
   private createMockRow(): any {
-    const mock: any = {};
-    const tableAlias = this.schema.name;
+    return new Proxy({}, new GroupedSourceRow(this.schema, this.schemaRegistry, this.manualJoins));
+  }
 
-    // Add columns as FieldRef objects - use pre-computed column name map if available
-    const columnNameMap = getColumnNameMapForSchema(this.schema);
-    const columnMeta = getSchemaColumnMeta(this.schema);
+  /** What the grouped selectors read: the original selection over a fresh row — a select-all row built on demand. */
+  private originalSelection(): any {
+    const onDemand: ((row: any) => any) | undefined = (this.originalSelector as any)[ROW_ON_DEMAND];
 
-    // Performance: Lazy-cache FieldRef objects
-    const fieldRefCache: Record<string, any> = {};
-
-    for (const [colName, dbColumnName] of columnNameMap) {
-      Object.defineProperty(mock, colName, {
-        get() {
-          let cached = fieldRefCache[colName];
-          if (!cached) {
-            cached = fieldRefCache[colName] = {
-              __fieldName: colName,
-              __dbColumnName: dbColumnName,
-              __tableAlias: tableAlias,
-              // Its mapper, as the root mock row of a plain query carries it: a value compared with the
-              // column binds through toDriver — in the grouped row's projection, its grouping key, an
-              // aggregate's argument and a HAVING over a key
-              __mapper: columnMeta.get(colName)?.mapper,
-            };
-          }
-          return cached;
-        },
-        enumerable: true,
-        configurable: true,
-      });
-    }
-
-    // Add navigation properties (collections and single references)
-    // Performance: Use pre-computed relation entries and cached schemas
-    const relationEntries = getRelationEntriesForSchema(this.schema);
-
-    for (const [relName, relConfig] of relationEntries) {
-      let targetSchema: TableSchema | undefined;
-      if (this.schemaRegistry) {
-        targetSchema = this.schemaRegistry.get(relConfig.targetTable);
-      }
-      if (!targetSchema) {
-        targetSchema = getTargetSchemaForRelation(this.schema, relName, relConfig);
-      }
-
-      if (relConfig.type === 'many') {
-        Object.defineProperty(mock, relName, {
-          get: () => {
-            return new CollectionQueryBuilder(
-              relName,
-              relConfig.targetTable,
-              relConfig.foreignKey || relConfig.foreignKeys?.[0] || '',
-              this.schema.name,
-              targetSchema,
-              this.schemaRegistry,
-              undefined,
-              relConfig.foreignKeys,  // Propagate composite FK / literal predicates
-              relConfig.matches
-            );
-          },
-          enumerable: true,
-          configurable: true,
-        });
-      } else {
-        Object.defineProperty(mock, relName, {
-          get: () => {
-            const refBuilder = new ReferenceQueryBuilder(
-              relName,
-              relConfig.targetTable,
-              relConfig.foreignKeys || [relConfig.foreignKey || ''],
-              relConfig.matches || [],
-              relConfig.isMandatory ?? false,
-              targetSchema,
-              this.schemaRegistry,
-              [],
-              this.schema.name
-            );
-            return refBuilder.createMockTargetRow();
-          },
-          enumerable: true,
-          configurable: true,
-        });
-      }
-    }
-
-    // Add columns from manually joined tables
-    for (const join of this.manualJoins) {
-      if ((join as any).isSubquery || !join.schema) {
-        continue;
-      }
-
-      const joinColumnNameMap = getColumnNameMapForSchema(join.schema);
-      if (!mock[join.alias]) {
-        mock[join.alias] = {};
-      }
-
-      // Lazy-cache for joined table
-      const joinFieldRefCache: Record<string, any> = {};
-      const joinAlias = join.alias;
-      for (const [colName, dbColumnName] of joinColumnNameMap) {
-        Object.defineProperty(mock[join.alias], colName, {
-          get() {
-            let cached = joinFieldRefCache[colName];
-            if (!cached) {
-              cached = joinFieldRefCache[colName] = {
-                __fieldName: colName,
-                __dbColumnName: dbColumnName,
-                __tableAlias: joinAlias,
-              };
-            }
-            return cached;
-          },
-          enumerable: true,
-          configurable: true,
-        });
-      }
-    }
-
-    return mock;
+    return (onDemand ?? this.originalSelector)(this.createMockRow());
   }
 
   /**
    * Create a mock GroupedItem for type inference
    */
   private createMockGroupedItem(): GroupedItem<TGroupingKey, TOriginalRow> {
-    const mockRow = this.createMockRow();
-    const mockOriginalSelection = this.originalSelector(mockRow);
+    const mockOriginalSelection = this.originalSelection();
     const mockKey = this.groupingKeySelector(mockOriginalSelection as TOriginalRow);
 
     return {

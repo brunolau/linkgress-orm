@@ -1,14 +1,19 @@
-import { Condition, ConditionBuilder, SqlFragment, SqlBuildContext, FieldRef, UnwrapSelection, and as andCondition, Placeholder, WhereConditionBase, castTo, ITEM_COLUMN_MAPPER } from './conditions';
+import { Condition, ConditionBuilder, SqlFragment, SqlBuildContext, FieldRef, UnwrapSelection, and as andCondition, Placeholder, PlaceholderSlots, WhereConditionBase, castTo, ITEM_COLUMN_MAPPER } from './conditions';
 import type { EnclosingCollectionScope } from './conditions';
-import { pgTypeOfValue, selectingOnlyColumns, selectorProjectingConditions, SELECTS_ONLY_COLUMNS } from './sql-functions';
+import { pgTypeOfValue, ROW_ON_DEMAND, selectorProjectingConditions, SELECTS_ONLY_COLUMNS } from './sql-functions';
 import { holdsAggregateFragment, holdsWindowFragment, isNumberResultMapper, projectedValueRoot, scalarSubqueryRead } from './sql-functions';
 import { numericZeroScaleMapper } from '../types/custom-types';
 import { collectionMarkerPattern } from './query-utils';
 import { PreparedQuery } from './prepared-query';
 import { TableSchema } from '../schema/table-builder';
 import type { CollectionStrategyType, OrderDirection, OrderByResult, FluentDelete, FluentQueryUpdate } from '../entity/db-context';
-import { TimeTracer, QueryExecutor, createSelectAllRow } from '../entity/db-context';
-import { assertNoCorrelatedAliasShadowing, forEachOrderByKey, getTableAlias, hasFieldName, isForeignChainRef, parseOrderBy } from './query-utils';
+import { StatementCache } from './statement-cache';
+import type { BuiltStatement } from './statement-cache';
+import { isReadOnDemand } from './row-on-demand';
+import { NO_NESTED_PATHS, once, SharedSelection } from './statement-shape';
+import type { ShapedCollection, StatementShape } from './statement-shape';
+import { TimeTracer, QueryExecutor, selectAllSelectorOf } from '../entity/db-context';
+import { assertNoCorrelatedAliasShadowing, forEachOrderByKey, getTableAlias, getterOf, hasFieldName, isForeignChainRef, parseOrderBy } from './query-utils';
 import type { DatabaseClient, QueryResult } from '../database/database-client.interface';
 import { Subquery } from './subquery';
 import { GroupedQueryBuilder } from './grouped-query';
@@ -288,14 +293,26 @@ export function getDbToPropertyMapForSchema(schema: TableSchema): Map<string, st
  * the shared descriptor map.
  *
  * Per-instance state (the lazy FieldRef cache and the memoized navigation rows)
- * lives in symbol-keyed slots read by the shared getters through `this`, so sharing
+ * lives in one symbol-keyed object read by the shared getters through `this`, so sharing
  * descriptors across rows is safe. The navigation-path arrays captured at build
  * time are shared by content — nothing downstream mutates them (they are always
  * spread-copied when extended).
  */
-const MOCK_ROW_FIELD_REFS = Symbol('linkgressMockFieldRefs');
-const MOCK_ROW_NAV_CACHE = Symbol('linkgressMockNavCache');
-const MOCK_ROW_CHAIN_ID = Symbol('linkgressMockChainId');
+const MOCK_ROW_SLOTS = Symbol('linkgressMockSlots');
+
+/** What a mock row holds of its own. */
+class MockRowSlots {
+  /** The FieldRefs it has handed out, by column. */
+  readonly refs: Record<string, any> = {};
+  /** The rows of its reference navigations (and the collections of a navigation's row) it has handed out, by relation. */
+  navigations: Record<string, any> | undefined = undefined;
+
+  /** @param chainId Which query the row belongs to, see mintMockRow. */
+  constructor(public chainId: string | number | undefined) {}
+}
+
+/** The slots of the row a getter is called on. */
+const slotsOf = (row: any): MockRowSlots => row[MOCK_ROW_SLOTS] ??= new MockRowSlots(undefined);
 
 /**
  * On the prototype of a SelectQueryBuilder's mock rows (non-enumerable): each column name's getter, as the
@@ -306,11 +323,12 @@ const MOCK_ROW_CHAIN_ID = Symbol('linkgressMockChainId');
  */
 export const MOCK_ROW_COLUMN_GETTERS = Symbol('linkgressMockColumnGetters');
 
-type MockRowSlots = {
-  [MOCK_ROW_FIELD_REFS]?: Record<string, any>;
-  [MOCK_ROW_NAV_CACHE]?: Record<string, any>;
-  [MOCK_ROW_CHAIN_ID]?: string | number;
-};
+/**
+ * What all references to one column of a cached row prototype say, but for the query they belong to: each names it
+ * (`__column`), so a query's shape holds the column instead of what it says (see StatementShape.ref). A prototype
+ * built for one row has no such column — another query's would be another one.
+ */
+const sharedColumn = <T extends object>(column: T): T | undefined => (MockRowCache.keeps() ? column : undefined);
 
 /** A navigation hop's own join as a cache-key part: its key columns on both sides, and INNER / LEFT. */
 const navigationJoinSignature = (foreignKeys: readonly string[] | undefined, matches: readonly string[] | undefined, isMandatory: boolean | undefined): string =>
@@ -321,9 +339,9 @@ const navigationPathSignature = (path: NavigationJoin[]): string => path
   .join('>');
 
 /**
- * A reference mock row: `Object.create(prototype)` plus its own state slots.
+ * A mock row: `Object.create(prototype)` plus its own state slots.
  *
- * `chainId` is the identity of the row this navigation hangs off, and it is propagated so the
+ * `chainId` is the identity of the query, or of the row a navigation's row hangs off, and it is propagated so the
  * field refs minted from the nav row answer "which query do I belong to?" the same way a plain
  * column ref does. Without it a navigation ref is anonymous, and an outer correlation written
  * THROUGH a navigation (`l.city!.name`) is indistinguishable from the inner table's own
@@ -331,11 +349,9 @@ const navigationPathSignature = (path: NavigationJoin[]): string => path
  * catch. Undefined stays undefined: a row minted outside any chain stays anonymous and keeps
  * the name-based treatment isForeignChainRef gives such refs.
  */
-const mintReferenceMockRow = (prototype: object, chainId?: string | number): any => {
+const mintMockRow = (prototype: object, chainId: string | number | undefined): any => {
   const mock: any = Object.create(prototype);
-  mock[MOCK_ROW_FIELD_REFS] = {};
-  mock[MOCK_ROW_NAV_CACHE] = {};
-  mock[MOCK_ROW_CHAIN_ID] = chainId;
+  mock[MOCK_ROW_SLOTS] = new MockRowSlots(chainId);
 
   return mock;
 };
@@ -343,7 +359,7 @@ const mintReferenceMockRow = (prototype: object, chainId?: string | number): any
 /**
  * Per-getter memo of the prototype a reference navigation's mock rows share.
  *
- * The per-row navigation slot (MOCK_ROW_NAV_CACHE) makes repeated reads of `p.user` on one row
+ * The per-row navigation slot (MockRowSlots.navigations) makes repeated reads of `p.user` on one row
  * free; the FIRST read on every row still constructed a `ReferenceQueryBuilder`, concatenated
  * its MockRowCache key (navigation-path signature included) and looked the prototype up — a
  * fresh, unhashed string per row. One holder lives in each reference-getter closure, and that
@@ -364,24 +380,7 @@ type MockPrototypeHolder = { prototype?: object };
  * read properties directly) but never enumerate it with own-property APIs.
  */
 const isReferenceMockRow = (value: unknown): boolean =>
-  value != null && typeof value === 'object' && Object.prototype.hasOwnProperty.call(value, MOCK_ROW_FIELD_REFS);
-
-/** `Object.getOwnPropertyDescriptor` that walks the prototype chain (stops before Object.prototype). */
-const findPropertyDescriptor = (value: object, key: string): PropertyDescriptor | undefined => {
-  let current: object | null = value;
-
-  while (current != null && current !== Object.prototype) {
-    const descriptor = Object.getOwnPropertyDescriptor(current, key);
-
-    if (descriptor) {
-      return descriptor;
-    }
-
-    current = Object.getPrototypeOf(current);
-  }
-
-  return undefined;
-};
+  value != null && typeof value === 'object' && Object.prototype.hasOwnProperty.call(value, MOCK_ROW_SLOTS);
 
 /**
  * Materializes a selector RESULT that is itself a mock row (identity selectors like
@@ -400,7 +399,7 @@ export const materializeMockSelection = (result: any): any => {
   const out: any = {};
 
   for (const key in result) {
-    if (findPropertyDescriptor(result, key)?.get != null) {
+    if (getterOf(result, key) !== undefined) {
       out[key] = result[key];
     }
   }
@@ -417,12 +416,12 @@ export const materializeMockSelection = (result: any): any => {
  * navigation row in it is the very object.
  */
 const materializeNestedMockRows = (value: any): any => {
-  if (isReferenceMockRow(value)) {
-    return materializeMockSelection(value);
+  if (value === null || typeof value !== 'object' || '__dbColumnName' in value) {
+    return value;
   }
 
-  if (value === null || typeof value !== 'object' || Array.isArray(value) || '__dbColumnName' in value) {
-    return value;
+  if (isReferenceMockRow(value)) {
+    return materializeMockSelection(value);
   }
 
   const proto = Object.getPrototypeOf(value);
@@ -433,10 +432,11 @@ const materializeNestedMockRows = (value: any): any => {
 
   let materialized: any;
 
-  for (const key of Object.keys(value)) {
-    const nested = materializeNestedMockRows(value[key]);
+  for (const key in value) {
+    const held = value[key];
+    const nested = materializeNestedMockRows(held);
 
-    if (nested !== value[key]) {
+    if (nested !== held) {
       materialized ??= { ...value };
       materialized[key] = nested;
     }
@@ -661,8 +661,9 @@ export const createJoinedTableMockRow = (
   const columnMeta = getSchemaColumnMeta(schema);
   const sourceTable = schema.name;
 
-  // Performance: Lazy-cache FieldRef objects
+  // Performance: Lazy-cache FieldRef objects, and the rows of its reference navigations
   const fieldRefCache: Record<string, any> = {};
+  const navCache: Record<string, any> = {};
 
   // Add columns as FieldRef objects with table alias
   for (const [colName, dbColumnName] of columnNameMap) {
@@ -713,11 +714,9 @@ export const createJoinedTableMockRow = (
     } else {
       // Non-enumerable to prevent Object.entries triggering getters (avoids stack overflow)
       Object.defineProperty(mock, relName, {
-        get(this: any) {
+        get() {
           // One mock target row per row and relation (a selector reading `p.user.*` several
           // times used to mint a builder and a row per access)
-          const slots: MockRowSlots = this;
-          const navCache = slots[MOCK_ROW_NAV_CACHE] ??= {};
           const cachedRow = navCache[relName];
           if (cachedRow !== undefined) {
             return cachedRow;
@@ -734,7 +733,7 @@ export const createJoinedTableMockRow = (
             alias,
             explicitNavigationAlias(alias, relName)
           );
-          return (navCache[relName] = refBuilder.createMockTargetRow(undefined, slots[MOCK_ROW_CHAIN_ID]));
+          return (navCache[relName] = refBuilder.createMockTargetRow());
         },
         enumerable: false,
         configurable: true,
@@ -745,17 +744,149 @@ export const createJoinedTableMockRow = (
   return mock;
 };
 
+/** Whether a value of a projection is a column of a row — not one of a CTE's or an aggregate, which are read their own way. */
+const isPlainColumn = (value: any): boolean => typeof value === 'object' && value !== null
+  && '__dbColumnName' in value && '__fieldName' in value && !('__cteKind' in value) && !('__isAggregationArray' in value)
+  && !('__collectionResult' in value) && typeof value.getMapper !== 'function';
+
+/** Writes down what a constant of a projection renders, see StatementShape. */
+const writeConstantShape = (shape: StatementShape, value: unknown): void => {
+  const pgType = shape.typedConstants ? pgTypeOfValue(value) : undefined;
+  shape.constant(value);
+
+  if (pgType === undefined) {
+    shape.atom('§constant');
+    shape.bound(value);
+  } else {
+    shape.node(castTo(value, pgType));
+  }
+};
+
+/** Writes down what the fields of a projection render, see StatementShape. @internal */
+export const writeFieldsShape = (shape: StatementShape, fields: any): void => {
+  for (const key in fields) {
+    if (Object.prototype.hasOwnProperty.call(fields, key)) {
+      shape.atom(key);
+      writeValueShape(shape, fields[key]);
+    }
+  }
+
+  shape.atom('§end');
+};
+
+/** Writes down what a projected value renders, see StatementShape. @internal */
+export const writeValueShape = (shape: StatementShape, value: any): void => {
+  if (shape.refusal !== undefined) {
+    return;
+  }
+
+  if (value === undefined || value === null) {
+    shape.atom(value === null ? '§null' : '§undefined');
+  } else if (typeof value === 'object' && '__dbColumnName' in value) {
+    shape.ref(value);
+  } else if (typeof value !== 'object') {
+    if (typeof value === 'function' || typeof value === 'symbol') {
+      shape.refuse('a function in the selection');
+    } else {
+      writeConstantShape(shape, value);
+    }
+  } else if (value instanceof WhereConditionBase || value instanceof Subquery || value instanceof CollectionQueryBuilder) {
+    shape.node(value);
+  } else if (Array.isArray(value)) {
+    shape.refuse('an array in the selection');
+  } else if (isReferenceMockRow(value)) {
+    shape.atom('§row');
+    writeFieldsShape(shape, materializeMockSelection(value));
+  } else if (value instanceof ReferenceQueryBuilder || '__collectionResult' in value || 'buildSql' in value) {
+    shape.refuse('a navigation in the selection');
+  } else {
+    const proto = Object.getPrototypeOf(value);
+
+    if (proto === Object.prototype || proto === null) {
+      shape.atom(findFirstGetterKey(value) === undefined ? '§fields' : '§getters');
+      writeFieldsShape(shape, value);
+    } else if (value.constructor === Object) {
+      shape.atom(proto);
+      shape.atom(findFirstGetterKey(value) === undefined ? '§fields' : '§getters');
+      writeFieldsShape(shape, value);
+    } else {
+      writeConstantShape(shape, value);
+    }
+  }
+};
+
+/** Writes down a CTE a statement declares — once, however often the statement names it. @internal */
+export const writeCteShape = (shape: StatementShape, cte: DbCte<any>): void => {
+  if (!shape.first(cte)) {
+    return;
+  }
+
+  shape.atom(cte.name);
+  shape.atom(cte.query);
+  shape.atom(cte.paramBase);
+  shape.atom(cte.materialized);
+  shape.atom(cte.dataModifying);
+  shape.dataModifying ||= cte.dataModifying;
+  shape.names([...cte.aggregationColumns]);
+  shape.atom(cte.dependencies.length);
+
+  for (const dependency of cte.dependencies) {
+    writeCteShape(shape, dependency);
+  }
+
+  shape.atom(cte.params.length);
+
+  for (const param of cte.params) {
+    shape.bound(param);
+  }
+};
+
+/** Writes down the joins a query adds by hand. @internal */
+export const writeManualJoinsShape = (shape: StatementShape, joins: readonly ManualJoinDefinition[]): void => {
+  shape.atom(joins.length);
+
+  for (const join of joins) {
+    shape.atom(join.type);
+    shape.atom(join.table);
+    shape.atom(join.alias);
+    shape.atom(join.schema);
+
+    if (join.cte) {
+      // Named by the join, declared by the statement
+      shape.atom('§cte');
+      shape.atom(join.cte.name);
+      shape.names([...join.cte.aggregationColumns]);
+    } else if ((join as any).subquery) {
+      shape.atom((join as any).isSubquery);
+      shape.node((join as any).subquery);
+    } else {
+      shape.atom(-1);
+    }
+
+    shape.node(join.condition);
+  }
+};
+
+/** Writes down the sets a query joins laterally. @internal */
+export const writeLateralSetsShape = (shape: StatementShape, joins: readonly LateralSetJoin[]): void => {
+  shape.atom(joins.length);
+
+  for (const { set, alias } of joins) {
+    shape.atom(alias);
+    shape.node(set);
+  }
+};
+
 /**
- * First enumerable key (own or inherited) backed by a getter — the "is this a mock row" probe
+ * First enumerable key (own or inherited) of an object read through getters — the "is this a mock row" probe
  * shared by the selection resolvers. All mock rows (root, collection-item, reference)
  * inherit their getters from a shared prototype; column getters are enumerable, so the first
- * enumerable getter is always a column and `row[key]` yields its FieldRef.
+ * enumerable key is always a column and `row[key]` yields its FieldRef. An object whose first property is a plain
+ * value is a projection the caller wrote: none of the others is looked at.
  */
 const findFirstGetterKey = (value: object): string | undefined => {
   for (const key in value) {
-    if (findPropertyDescriptor(value, key)?.get != null) {
-      return key;
-    }
+    return getterOf(value, key) !== undefined ? key : undefined;
   }
 
   return undefined;
@@ -1070,7 +1201,7 @@ interface FieldRead {
  * what lets a subquery tell its OWN refs from ones leaking in from an OUTER chain (see
  * isForeignChainRef).
  *
- * Navigation rows inherit the id of the row they hang off (`mintReferenceMockRow`), so
+ * Navigation rows inherit the id of the row they hang off (`mintMockRow`), so
  * `outer.nav.col` carries the OUTER chain while `inner.nav.col` carries the inner one even
  * when both render under the same alias. That propagation is load-bearing: without it a
  * correlation written through a navigation is anonymous and indistinguishable from the inner
@@ -1245,9 +1376,7 @@ export class QueryBuilder<TSchema extends TableSchema, TRow = any> {
    * in a projection, `column "undefined"` in a WHERE, an ORDER BY key silently dropped).
    */
   private selectAllRow(): (row: any) => any {
-    const schema = this.schema;
-
-    return selectingOnlyColumns((row: any) => createSelectAllRow(schema, row));
+    return selectAllSelectorOf(this.schema);
   }
 
   /**
@@ -1297,18 +1426,15 @@ export class QueryBuilder<TSchema extends TableSchema, TRow = any> {
     // `.where()` chains). Opt-in via the same static switch; OFF = fresh prototype
     // per row (the pre-0.4.70 behaviour). Consumers must not probe mock rows with
     // OWN-property APIs (`Object.keys`, `{...row}`) — see `isReferenceMockRow`.
-    const prototype = MockRowCache.getOrBuild(
-      `select|${MockRowCache.modelKey(this.schemaRegistry)}|${this.schema.name}`,
+    const prototype = MockRowCache.getOrBuildForSchema(
+      'select',
+      this.schema,
+      this.schemaRegistry,
       () => Object.defineProperties({}, this.buildRootMockDescriptors()),
     );
 
-    const mock: any = Object.create(prototype);
-    mock[MOCK_ROW_FIELD_REFS] = {};
-    mock[MOCK_ROW_CHAIN_ID] = this.chainId;
-
     // Cache the mock for reuse
-    this._cachedMockRow = mock;
-    return mock;
+    return (this._cachedMockRow = mintMockRow(prototype, this.chainId));
   }
 
   /**
@@ -1346,21 +1472,23 @@ export class QueryBuilder<TSchema extends TableSchema, TRow = any> {
     // Add columns as FieldRef objects - type-safe with property name and database column name
     for (const [colName, dbColumnName] of columnNameMap) {
       const mapper = columnMappers[colName];
+      const sqlType = columnSqlTypes[colName];
+      const column = sharedColumn({ __fieldName: colName, __dbColumnName: dbColumnName, __tableAlias: tableAlias, __mapper: mapper, __sqlType: sqlType });
       descriptors[colName] = {
         get(this: any) {
-          const slots: MockRowSlots = this;
-          const fieldRefCache = slots[MOCK_ROW_FIELD_REFS] ??= {};
-          let cached = fieldRefCache[colName];
+          const { refs, chainId } = slotsOf(this);
+          let cached = refs[colName];
           if (!cached) {
-            cached = fieldRefCache[colName] = {
+            cached = refs[colName] = {
               __fieldName: colName,
               __dbColumnName: dbColumnName,
               __tableAlias: tableAlias,
-              __chainId: slots[MOCK_ROW_CHAIN_ID],
+              __chainId: chainId,
               // Include mapper for toDriver transformation in conditions
               __mapper: mapper,
               // Column SQL type — lets flag* emit width-exact mask casts
-              __sqlType: columnSqlTypes[colName],
+              __sqlType: sqlType,
+              __column: column,
             };
           }
           return cached;
@@ -1414,14 +1542,14 @@ export class QueryBuilder<TSchema extends TableSchema, TRow = any> {
           get(this: any) {
             // One mock target row per row and relation (a selector reading `p.user.*` several
             // times used to mint a builder and a row per access)
-            const slots: MockRowSlots = this;
-            const navCache = slots[MOCK_ROW_NAV_CACHE] ??= {};
+            const slots = slotsOf(this);
+            const navCache = slots.navigations ??= {};
             const cachedRow = navCache[relName];
             if (cachedRow !== undefined) {
               return cachedRow;
             }
             if (holder.prototype !== undefined && MockRowCache.isEnabled()) {
-              return (navCache[relName] = mintReferenceMockRow(holder.prototype, slots[MOCK_ROW_CHAIN_ID]));
+              return (navCache[relName] = mintMockRow(holder.prototype, slots.chainId));
             }
             const refBuilder = new ReferenceQueryBuilder(
               relName,
@@ -1434,7 +1562,7 @@ export class QueryBuilder<TSchema extends TableSchema, TRow = any> {
               [],  // Empty navigation path for first level navigation
               sourceTableName  // Pass source table name for lateral join correlation
             );
-            return (navCache[relName] = refBuilder.createMockTargetRow(holder, slots[MOCK_ROW_CHAIN_ID]));
+            return (navCache[relName] = refBuilder.createMockTargetRow(holder, slots.chainId));
           },
           enumerable: false,
           configurable: true,
@@ -1856,15 +1984,34 @@ export class SelectQueryBuilder<TSelection> {
   }
 
   /**
+   * The row a callback over this selection reads: the selection itself — for a table's select-all row, read on
+   * demand (see selectAllSelectorOf): a callback reads a few of its columns.
+   */
+  private selectedRow(mockRow: any): any {
+    const onDemand: ((row: any) => any) | undefined = (this.selector as any)[ROW_ON_DEMAND];
+
+    return onDemand !== undefined ? onDemand(mockRow) : materializeMockSelection(this.selector(mockRow));
+  }
+
+  /**
+   * `selector` applied to {@link selectedRow}. A select-all row it returns as it got it (`b => b`) is the full row,
+   * made in one go; one it has looked at as an object is that object by now, with whatever it changed on it.
+   */
+  private selectFromRow<TNewSelection>(mockRow: any, selector: (row: any) => TNewSelection): TNewSelection {
+    const row = this.selectedRow(mockRow);
+    const selection = selector(row);
+    const isWholeRow = selection === row && (this.selector as any)[ROW_ON_DEMAND] !== undefined && isReadOnDemand(row);
+
+    return isWholeRow ? this.selector(mockRow) as any : selection;
+  }
+
+  /**
    * Transform the selection with a new selector
    * UnwrapSelection extracts the value types from SqlFragment<T> expressions
    */
   select<TNewSelection>(selector: (row: TSelection) => TNewSelection): SelectQueryBuilder<UnwrapSelection<TNewSelection>> {
     // Create a composed selector that applies both transformations
-    const composedSelector = (row: any) => {
-      const firstResult = materializeMockSelection(this.selector(row));
-      return selector(firstResult);
-    };
+    const composedSelector = (row: any) => this.selectFromRow(row, selector);
 
     return new SelectQueryBuilder(
       this.schema,
@@ -1952,8 +2099,7 @@ export class SelectQueryBuilder<TSelection> {
     this.joinCounter = this.joinCounter + 1;
 
     const mockRow = this._createMockRow();
-    const selectedMock = materializeMockSelection(this.selector(mockRow));
-    const leftMock = this.createFieldRefProxy(selectedMock, true);
+    const leftMock = this.createFieldRefProxy(this.selectedRow(mockRow), true);
     const rightMock = this.createMockRowForTable(rightSchema, rightAlias);
 
     const onCondition = on(leftMock, rightMock as TRight);
@@ -1990,8 +2136,7 @@ export class SelectQueryBuilder<TSelection> {
     filter?: (left: any, right: TRight) => Condition
   ): this {
     const mockRow = this._createMockRow();
-    const selectedMock = materializeMockSelection(this.selector(mockRow));
-    const leftMock = this.createFieldRefProxy(selectedMock, true);
+    const leftMock = this.createFieldRefProxy(this.selectedRow(mockRow), true);
     const rightMock = this.createMockRowForCte(cte as DbCte<any>);
 
     const onCondition = on(leftMock, rightMock as TRight);
@@ -2023,8 +2168,8 @@ export class SelectQueryBuilder<TSelection> {
 
   where(condition: (row: any) => Condition): this {
     const mockRow = this._createMockRow();
-    // Apply the selector to get the selected shape that the user sees in the WHERE condition
-    const selectedMock = materializeMockSelection(this.selector(mockRow));
+    // The selected shape that the user sees in the WHERE condition
+    const selectedMock = this.selectedRow(mockRow);
     // Wrap in proxy - for WHERE, we preserve original column names
     const fieldRefProxy = this.createFieldRefProxy(selectedMock, true);
     const newCondition = condition(fieldRefProxy);
@@ -2215,8 +2360,7 @@ export class SelectQueryBuilder<TSelection> {
   orderBy<T>(selector: (row: TSelection) => Array<[T, OrderDirection]>): this;
   orderBy<T>(selector: (row: TSelection) => T | T[] | Array<[T, OrderDirection]>): this {
     const mockRow = this._createMockRow();
-    const selectedMock = materializeMockSelection(this.selector(mockRow));
-    const result = selector(this.createOrderByProxy(selectedMock));
+    const result = selector(this.createOrderByProxy(this.selectedRow(mockRow)));
 
     // Clear previous orderBy - last one takes precedence
     this.orderByFields = [];
@@ -2407,7 +2551,7 @@ export class SelectQueryBuilder<TSelection> {
 
     // Create mock for the current selection (left side)
     const mockRow = this._createMockRow();
-    const mockLeftSelection = materializeMockSelection(this.selector(mockRow));
+    const mockLeftSelection = this.selectedRow(mockRow);
 
     // Create mock for the subquery result (right side)
     // For subqueries, we create a mock based on the result type
@@ -2429,7 +2573,7 @@ export class SelectQueryBuilder<TSelection> {
 
     // Create a new selector
     const composedSelector = (row: any) => {
-      const leftResult = materializeMockSelection(this.selector(row));
+      const leftResult = this.selectedRow(row);
       const freshMockRight = this.createMockRowForSubquery<TSubqueryResult>(alias, subquery);
       return selector(leftResult as TSelection, freshMockRight);
     };
@@ -2508,7 +2652,7 @@ export class SelectQueryBuilder<TSelection> {
     // Create mock for the current selection (left side)
     // IMPORTANT: We call the selector with the mock row to get a result that contains FieldRef objects
     const mockRow = this._createMockRow();
-    const mockLeftSelection = materializeMockSelection(this.selector(mockRow));
+    const mockLeftSelection = this.selectedRow(mockRow);
 
     // The mockLeftSelection now contains FieldRef objects (with __fieldName, __dbColumnName, __tableAlias)
     // These FieldRef objects preserve the table context
@@ -2531,7 +2675,7 @@ export class SelectQueryBuilder<TSelection> {
 
     // Create a new selector that first applies the current selector, then the new selector
     const composedSelector = (row: any) => {
-      const leftResult = materializeMockSelection(this.selector(row));
+      const leftResult = this.selectedRow(row);
       const freshMockRight = this.createMockRowForTable(rightSchema, rightAlias);
       return selector(leftResult as TSelection, freshMockRight as TRight);
     };
@@ -2584,7 +2728,7 @@ export class SelectQueryBuilder<TSelection> {
 
     // Create mock for the current selection (left side)
     const mockRow = this._createMockRow();
-    const mockLeftSelection = materializeMockSelection(this.selector(mockRow));
+    const mockLeftSelection = this.selectedRow(mockRow);
 
     // Create mock for the CTE columns (right side)
     const mockRight = this.createMockRowForCte(cte);
@@ -2605,7 +2749,7 @@ export class SelectQueryBuilder<TSelection> {
 
     // Create a new selector
     const composedSelector = (row: any) => {
-      const leftResult = materializeMockSelection(this.selector(row));
+      const leftResult = this.selectedRow(row);
       const freshMockRight = this.createMockRowForCte(cte);
       return selector(leftResult as TSelection, freshMockRight as TRight);
     };
@@ -2648,7 +2792,7 @@ export class SelectQueryBuilder<TSelection> {
 
     // Create mock for the current selection (left side)
     const mockRow = this._createMockRow();
-    const mockLeftSelection = materializeMockSelection(this.selector(mockRow));
+    const mockLeftSelection = this.selectedRow(mockRow);
 
     // Create mock for the subquery result (right side)
     const mockRight = this.createMockRowForSubquery<TSubqueryResult>(alias, subquery);
@@ -2669,7 +2813,7 @@ export class SelectQueryBuilder<TSelection> {
 
     // Create a new selector
     const composedSelector = (row: any) => {
-      const leftResult = materializeMockSelection(this.selector(row));
+      const leftResult = this.selectedRow(row);
       const freshMockRight = this.createMockRowForSubquery<TSubqueryResult>(alias, subquery);
       return selector(leftResult as TSelection, freshMockRight);
     };
@@ -2726,7 +2870,7 @@ export class SelectQueryBuilder<TSelection> {
 
     // Create mock for the current selection (left side)
     const mockRow = this._createMockRow();
-    const mockLeftSelection = materializeMockSelection(this.selector(mockRow));
+    const mockLeftSelection = this.selectedRow(mockRow);
 
     // Create mock for the right table
     const mockRight = this.createMockRowForTable(rightSchema, rightAlias);
@@ -2745,7 +2889,7 @@ export class SelectQueryBuilder<TSelection> {
 
     // Create a new selector that first applies the current selector, then the new selector
     const composedSelector = (row: any) => {
-      const leftResult = materializeMockSelection(this.selector(row));
+      const leftResult = this.selectedRow(row);
       const freshMockRight = this.createMockRowForTable(rightSchema, rightAlias);
       return selector(leftResult as TSelection, freshMockRight as TRight);
     };
@@ -2812,7 +2956,7 @@ export class SelectQueryBuilder<TSelection> {
     }
 
     const mockRow = this._createMockRow();
-    const set = source(materializeMockSelection(this.selector(mockRow)) as TSelection);
+    const set = source(this.selectedRow(mockRow) as TSelection);
 
     if (!(set instanceof SetReturningFunction)) {
       throw new Error('crossJoinLateral(): the source must return a set-returning function — unnest(…), unnestZip(…), jsonbArrayElements(…), jsonbEachText(…)');
@@ -2820,7 +2964,7 @@ export class SelectQueryBuilder<TSelection> {
 
     // The set's row belongs to this query's chain: a query nested in the projection reads it as a correlation
     const setRow = createSetRow(set, alias, this.chainId);
-    const composedSelector = (row: any) => selector(materializeMockSelection(this.selector(row)) as TSelection, setRow);
+    const composedSelector = (row: any) => selector(this.selectedRow(row) as TSelection, setRow);
 
     return new SelectQueryBuilder(
       this.schema,
@@ -2944,10 +3088,7 @@ export class SelectQueryBuilder<TSelection> {
    * Select distinct rows
    */
   selectDistinct<TNewSelection>(selector: (row: TSelection) => TNewSelection): SelectQueryBuilder<TNewSelection> {
-    const composedSelector = (row: any) => {
-      const firstResult = materializeMockSelection(this.selector(row));
-      return selector(firstResult);
-    };
+    const composedSelector = (row: any) => this.selectFromRow(row, selector);
 
     return new SelectQueryBuilder(
       this.schema,
@@ -2987,7 +3128,7 @@ export class SelectQueryBuilder<TSelection> {
     let fieldToAggregate: any;
     if (selector) {
       const mockRow = this._createMockRow();
-      const mockSelection = materializeMockSelection(this.selector(mockRow));
+      const mockSelection = this.selectedRow(mockRow);
       fieldToAggregate = selector(mockSelection as TSelection);
     } else {
       // No selector - use the current selection
@@ -3023,7 +3164,7 @@ export class SelectQueryBuilder<TSelection> {
     let fieldToAggregate: any;
     if (selector) {
       const mockRow = this._createMockRow();
-      const mockSelection = materializeMockSelection(this.selector(mockRow));
+      const mockSelection = this.selectedRow(mockRow);
       fieldToAggregate = selector(mockSelection as TSelection);
     } else {
       // No selector - use the current selection
@@ -3059,7 +3200,7 @@ export class SelectQueryBuilder<TSelection> {
     let fieldToAggregate: any;
     if (selector) {
       const mockRow = this._createMockRow();
-      const mockSelection = materializeMockSelection(this.selector(mockRow));
+      const mockSelection = this.selectedRow(mockRow);
       fieldToAggregate = selector(mockSelection as TSelection);
     } else {
       // No selector - use the current selection
@@ -3091,7 +3232,7 @@ export class SelectQueryBuilder<TSelection> {
       executor: this.executor,
     };
 
-    const { sql, params } = this.buildAggregateQuery(context, 'count');
+    const { sql, params } = this.buildAggregateStatement(context, 'count');
 
     const result = this.executor
       ? await this.executor.query(sql, params)
@@ -3108,7 +3249,7 @@ export class SelectQueryBuilder<TSelection> {
     this._includeCountOver = true;
     try {
       const options = this.executor?.getOptions();
-      const tracer = new TimeTracer(options?.traceTime ?? false, options?.logger);
+      const tracer = options?.traceTime ? new TimeTracer(true, options.logger) : TimeTracer.OFF;
 
       tracer.startPhase('queryBuild');
 
@@ -3128,7 +3269,7 @@ export class SelectQueryBuilder<TSelection> {
       // COUNT(*) OVER() is computed before a set-returning projection value multiplies the rows
       this.assertCountableProjection('countOver', selectionResult);
 
-      const { sql, params, nestedPaths } = tracer.trace('buildQuery', () => this.buildQuery(selectionResult, context));
+      const { sql, params, nestedPaths } = tracer.trace('buildQuery', () => this.buildStatement(selectionResult, context));
       tracer.endPhase();
 
       tracer.startPhase('queryExecution');
@@ -3190,7 +3331,7 @@ export class SelectQueryBuilder<TSelection> {
       executor: this.executor,
     };
 
-    const { sql, params } = this.buildAggregateQuery(context, 'exists');
+    const { sql, params } = this.buildAggregateStatement(context, 'exists');
 
     const result = this.executor
       ? await this.executor.query(sql, params)
@@ -3244,7 +3385,7 @@ export class SelectQueryBuilder<TSelection> {
    * Build SQL for use in UNION queries (without ORDER BY, LIMIT, OFFSET)
    * @internal Used by UnionQueryBuilder
    */
-  buildUnionSql(context: SqlBuildContext): string {
+  buildUnionSql(context: SqlBuildContext, selection?: () => any): string {
     const queryContext: QueryContext = {
       ctes: new Map(),
       cteCounter: 0,
@@ -3260,8 +3401,7 @@ export class SelectQueryBuilder<TSelection> {
       hoistedCteNames: context.hoistedCteNames,
     };
 
-    const mockRow = this._createMockRow();
-    const selectionResult = materializeMockSelection(this.selector(mockRow));
+    const selectionResult = selection === undefined ? this._evaluateUnionLeg() : selection();
 
     // Build query without ORDER BY, LIMIT, OFFSET for union component
     const { sql, nestedPaths } = this.buildQueryCore(selectionResult, queryContext, false);
@@ -3281,6 +3421,31 @@ export class SelectQueryBuilder<TSelection> {
     };
 
     return sql;
+  }
+
+  /** The selection a union builds this leg with. @internal */
+  _evaluateUnionLeg(): any {
+    return materializeMockSelection(this.selector(this._createMockRow()));
+  }
+
+  /** Writes down what this leg of a union renders, see StatementShape. @internal */
+  _writeUnionLeg(shape: StatementShape, selection: () => any): void {
+    const typedConstants = shape.typedConstants;
+    shape.typedConstants = false;
+    shape.atom(this.client.supportsBinaryArrayResults());
+    this._writeShape(shape, selection);
+    shape.typedConstants = typedConstants;
+    shape.reads({
+      _readPlan: () => this._lastUnionMetadata?.nestedPaths,
+      _adoptReadPlan: plan => {
+        this._lastUnionMetadata = {
+          nestedPaths: plan as Set<string>,
+          get selectionResult() {
+            return selection();
+          },
+        };
+      },
+    });
   }
 
   /**
@@ -3352,7 +3517,7 @@ export class SelectQueryBuilder<TSelection> {
 
     const mockRow = this._createMockRow();
     const selectionResult = materializeMockSelection(this.selector(mockRow));
-    const { sql, params, nestedPaths } = this.buildQuery(selectionResult, context);
+    const { sql, params, nestedPaths } = this.buildStatement(selectionResult, context);
 
     // Create transform function that captures current state
     const transformFn = (rows: any[]): ResolveCollectionResults<TSelection>[] => {
@@ -3413,7 +3578,7 @@ export class SelectQueryBuilder<TSelection> {
 
     const mockRow = this._createMockRow();
     const selectionResult = materializeMockSelection(this.selector(mockRow));
-    const { sql, params, nestedPaths } = this.buildQuery(selectionResult, context);
+    const { sql, params, nestedPaths } = this.buildStatement(selectionResult, context);
 
     // Restore original limit
     this.limitValue = originalLimit;
@@ -3467,7 +3632,7 @@ export class SelectQueryBuilder<TSelection> {
       executor: this.executor,
     };
 
-    const { sql, params } = this.buildAggregateQuery(context, 'count');
+    const { sql, params } = this.buildAggregateStatement(context, 'count');
 
     const future = new FutureCountQuery(sql, params, this.client, this.executor);
     future._batchMeta = { hasNestedPaths: false };
@@ -3782,7 +3947,7 @@ export class SelectQueryBuilder<TSelection> {
    */
   async toList(): Promise<ResolveCollectionResults<TSelection>[]> {
     const options = this.executor?.getOptions();
-    const tracer = new TimeTracer(options?.traceTime ?? false, options?.logger);
+    const tracer = options?.traceTime ? new TimeTracer(true, options.logger) : TimeTracer.OFF;
 
     // Query Build Phase
     tracer.startPhase('queryBuild');
@@ -3806,9 +3971,10 @@ export class SelectQueryBuilder<TSelection> {
     // parent row beyond the relation key stays in the base query, where it renders as LATERAL
     // (see CollectionQueryBuilder.getOuterFieldRefs): an aggregate over temp-table parent ids
     // cannot see that row.
-    const collections = tracer.trace('detectCollections', () => this.detectCollections(selectionResult))
-      .filter(collection => this.collectionStrategy !== 'temptable' || !collection.builder.rendersLateral());
-    const useTempTableStrategy = this.collectionStrategy === 'temptable' && collections.length > 0;
+    const collections = tracer.trace('detectCollections', () => (this.collectionStrategy === 'temptable'
+      ? this.detectCollections(selectionResult).filter(collection => !collection.builder.rendersLateral())
+      : []));
+    const useTempTableStrategy = collections.length > 0;
 
     tracer.endPhase();
 
@@ -3889,7 +4055,7 @@ export class SelectQueryBuilder<TSelection> {
   private async executeSinglePhase(selectionResult: any, context: QueryContext, tracer: TimeTracer): Promise<any[]> {
     // Build the query
     tracer.startPhase('queryBuild');
-    const { sql, params, nestedPaths } = tracer.trace('buildQuery', () => this.buildQuery(selectionResult, context));
+    const { sql, params, nestedPaths } = tracer.trace('buildQuery', () => this.buildStatement(selectionResult, context));
     tracer.endPhase();
 
     // Execute using executor if available, otherwise use client directly
@@ -4773,7 +4939,7 @@ export class SelectQueryBuilder<TSelection> {
       jsonArrayProjection: !this.client.supportsBinaryArrayResults(),
       paramCounter: 1,
       allParams: [],
-      placeholders: new Map(),
+      placeholders: new PlaceholderSlots(),
       collectionStrategy: this.collectionStrategy,
       executor: this.executor,
     };
@@ -4787,11 +4953,6 @@ export class SelectQueryBuilder<TSelection> {
 
     // Create transform function (closure over schema, selection, nestedPaths)
     const transformFn = (rows: any[]): ResolveCollectionResults<TSelection>[] => {
-      // If rawResult is enabled, return raw rows without any processing
-      if (this.executor?.getOptions().rawResult) {
-        return rows as any;
-      }
-
       // Reconstruct nested objects from flat row data (if any)
       if (nestedPaths.size > 0) {
         rows = this.reconstructNestedRows(rows, nestedPaths);
@@ -4809,7 +4970,8 @@ export class SelectQueryBuilder<TSelection> {
       transformFn,
       name,
       // Every value the build bound (literals, param(), CTE parameters) — the placeholders fill the rest
-      [...context.allParams]
+      [...context.allParams],
+      { executor: this.executor, batchMeta: () => this.buildBatchMeta(selectionResult, nestedPaths.size > 0) }
     );
   }
 
@@ -5978,22 +6140,19 @@ ${joinClauses.join('\n')}`;
     // (`chainId`, FieldRef cache, join sub-objects) lives in symbol-keyed slots read
     // through `this`. Opt-in via the same static switch; OFF = fresh prototype per row
     // (the pre-0.4.70 behaviour).
-    const joinSig = this.manualJoins
-      .filter(j => !(j as any).isSubquery && j.schema)
-      .map(j => `${j.alias}:${j.schema!.name}`)
-      .join('+');
+    const build = () => Object.defineProperties({}, this.buildRootMockDescriptors());
+    const joinSig = this.manualJoins.length === 0
+      ? ''
+      : this.manualJoins
+        .filter(j => !(j as any).isSubquery && j.schema)
+        .map(j => `${j.alias}:${j.schema!.name}`)
+        .join('+');
 
-    const prototype = MockRowCache.getOrBuild(
-      `qb|${MockRowCache.modelKey(this.schemaRegistry)}|${this.schema.name}|${joinSig}`,
-      () => Object.defineProperties({}, this.buildRootMockDescriptors()),
-    );
+    const prototype = joinSig === ''
+      ? MockRowCache.getOrBuildForSchema('qb', this.schema, this.schemaRegistry, build)
+      : MockRowCache.getOrBuild(`qb|${MockRowCache.modelKey(this.schemaRegistry)}|${this.schema.name}|${joinSig}`, build);
 
-    const mock: any = Object.create(prototype);
-    mock[MOCK_ROW_FIELD_REFS] = {};
-    mock[MOCK_ROW_NAV_CACHE] = {};
-    mock[MOCK_ROW_CHAIN_ID] = this.chainId;
-
-    return mock;
+    return mintMockRow(prototype, this.chainId);
   }
 
   /**
@@ -6024,21 +6183,23 @@ ${joinClauses.join('\n')}`;
     // Add columns as FieldRef objects - type-safe with property name and database column name
     for (const [colName, dbColumnName] of columnNameMap) {
       const mapper = columnMappers[colName];
+      const sqlType = columnSqlTypes[colName];
+      const column = sharedColumn({ __fieldName: colName, __dbColumnName: dbColumnName, __tableAlias: tableAlias, __mapper: mapper, __sqlType: sqlType });
       descriptors[colName] = {
         get(this: any) {
-          const slots: MockRowSlots = this;
-          const fieldRefCache = slots[MOCK_ROW_FIELD_REFS] ??= {};
-          let cached = fieldRefCache[colName];
+          const { refs, chainId } = slotsOf(this);
+          let cached = refs[colName];
           if (!cached) {
-            cached = fieldRefCache[colName] = {
+            cached = refs[colName] = {
               __fieldName: colName,
               __dbColumnName: dbColumnName,
               __tableAlias: tableAlias,
-              __chainId: slots[MOCK_ROW_CHAIN_ID],
+              __chainId: chainId,
               // Include mapper for toDriver transformation in conditions
               __mapper: mapper,
               // Column SQL type — lets flag* emit width-exact mask casts
-              __sqlType: columnSqlTypes[colName],
+              __sqlType: sqlType,
+              __column: column,
             };
           }
           return cached;
@@ -6065,8 +6226,7 @@ ${joinClauses.join('\n')}`;
       const joinAlias = join.alias;
       descriptors[joinAlias] = {
         get(this: any) {
-          const slots: MockRowSlots = this;
-          const navCache = slots[MOCK_ROW_NAV_CACHE] ??= {};
+          const navCache = slotsOf(this).navigations ??= {};
           let sub = navCache[joinAlias];
           if (sub === undefined) {
             sub = navCache[joinAlias] = {};
@@ -6144,14 +6304,14 @@ ${joinClauses.join('\n')}`;
           get(this: any) {
             // One mock target row per row and relation (a selector reading `p.user.*` several
             // times used to mint a builder and a row per access)
-            const slots: MockRowSlots = this;
-            const navCache = slots[MOCK_ROW_NAV_CACHE] ??= {};
+            const slots = slotsOf(this);
+            const navCache = slots.navigations ??= {};
             const cachedRow = navCache[relName];
             if (cachedRow !== undefined) {
               return cachedRow;
             }
             if (holder.prototype !== undefined && MockRowCache.isEnabled()) {
-              return (navCache[relName] = mintReferenceMockRow(holder.prototype, slots[MOCK_ROW_CHAIN_ID]));
+              return (navCache[relName] = mintMockRow(holder.prototype, slots.chainId));
             }
             const refBuilder = new ReferenceQueryBuilder(
               relName,
@@ -6165,7 +6325,7 @@ ${joinClauses.join('\n')}`;
               sourceTableName  // Pass source table name for lateral join correlation
             );
             // Return a mock object that exposes the target table's columns
-            return (navCache[relName] = refBuilder.createMockTargetRow(holder, slots[MOCK_ROW_CHAIN_ID]));
+            return (navCache[relName] = refBuilder.createMockTargetRow(holder, slots.chainId));
           },
           enumerable: false,
           configurable: true,
@@ -7168,6 +7328,78 @@ ${joinClauses.join('\n')}`;
 
     // Resolve all joins through the schema graph
     this.resolveJoinsForTableAliases(allTableAliases, joins);
+  }
+
+  /** Writes down everything this query's SQL depends on, see StatementShape. @internal */
+  _writeShape(shape: StatementShape, selection: (() => unknown) | undefined): void {
+    shape.atom(this.constructor);
+    shape.atom(this.schema);
+    shape.atom(this.schemaRegistry);
+    shape.chain(this.chainId);
+    shape.atom(this.limitValue);
+    shape.atom(this.offsetValue);
+    shape.atom(this.lockClause);
+    shape.atom(this.isDistinct);
+    shape.atom(this._includeCountOver);
+    shape.atom(this.collectionStrategy);
+    shape.names(this.lateralNavigations);
+    shape.atom(this.ctes.length);
+
+    for (const cte of this.ctes) {
+      writeCteShape(shape, cte);
+    }
+
+    writeManualJoinsShape(shape, this.manualJoins);
+
+    if (this.whereCond) {
+      shape.node(this.whereCond);
+    } else {
+      shape.atom('§all');
+    }
+
+    shape.atom(this.orderByFields.length);
+
+    for (const entry of this.orderByFields) {
+      shape.atom(entry.field);
+      shape.atom(entry.direction);
+      shape.atom(entry.nestedAlias);
+
+      if (entry.ref !== undefined) {
+        shape.ref(entry.ref);
+      } else {
+        shape.atom(-1);
+      }
+
+      if (entry.expression !== undefined) {
+        shape.node(entry.expression);
+      } else {
+        shape.atom(-1);
+      }
+    }
+
+    writeLateralSetsShape(shape, this.lateralSets);
+
+    if (selection === undefined) {
+      shape.atom('§rows');
+    } else if ((this.selector as any)[ROW_ON_DEMAND] !== undefined) {
+      // The whole row of the schema, which is written above
+      shape.atom('§whole row');
+    } else {
+      writeValueShape(shape, selection());
+    }
+  }
+
+  /** The statement of this query: built, or the kept one of an equal query with this one's values (see StatementCache). */
+  private buildStatement(selection: any, context: QueryContext): BuiltStatement {
+    if (!StatementCache.isEnabled()) {
+      return this.buildQuery(selection, context);
+    }
+
+    return StatementCache.statement(this.schema, shape => {
+      shape.atom(context.useJsonArrayAggregation);
+      shape.atom(context.jsonArrayProjection);
+      this._writeShape(shape, () => selection);
+    }, () => this.buildQuery(selection, context));
   }
 
   /**
@@ -8247,7 +8479,7 @@ ${joinClauses.join('\n')}`;
     const reads: FieldRead[] = [];
 
     for (const key in selection) {
-      reads.push(this.compileFieldRead(key, selection[key], disableMappers, literalsFromRows, false, rows, [key]));
+      reads.push(this.compileFieldRead(key, selection[key], disableMappers, literalsFromRows, false, rows, []));
     }
 
     // Transform each row using the compiled reads
@@ -8287,8 +8519,8 @@ ${joinClauses.join('\n')}`;
    * nested object (`nested`) keeps NULL as null, as nested values always did; at the top level a
    * value that is not a column of the table reads NULL as undefined. A value read through a mapper
    * declared `immutable` shares its mapped values within the result set (forResultSet): a FieldRead
-   * never serves another result set. `rows` / `path`: the result set's rows and the keys down to this
-   * value in each of them — how many values a memo reads (a collection's items counted when one asks).
+   * never serves another result set. `rows` / `parents`: the result set's rows and the keys down to the object
+   * that holds this value in each of them — how many values a memo reads (a collection's items counted when one asks).
    */
   private compileFieldRead(
     key: string,
@@ -8297,12 +8529,17 @@ ${joinClauses.join('\n')}`;
     literalsFromRows: boolean,
     nested: boolean,
     rows: readonly any[],
-    path: readonly string[]
+    parents: readonly string[]
   ): FieldRead {
     // Check for navigation placeholders first (most common early exit)
     if (value === undefined) {
       // A nested undefined renders as NULL (see renderFlatNestedLeaf)
       return nested ? { key, type: FieldType.FIELD_REF_NO_MAPPER, value } : { key, type: FieldType.NAVIGATION, value };
+    }
+
+    // A column: none of what follows asks for one
+    if (isPlainColumn(value)) {
+      return this.compileColumnRead(key, value, disableMappers, nested, rows.length);
     }
 
     // A literal reads back as itself — it rides the statement as a parameter, which the database
@@ -8319,9 +8556,10 @@ ${joinClauses.join('\n')}`;
     if (navigationRow || (isPlainNestedProjection(value) && findFirstGetterKey(value) == null)) {
       const fields = navigationRow ? materializeMockSelection(value) : value;
       const children: FieldRead[] = [];
+      const path = [...parents, key];
 
       for (const childKey in fields) {
-        children.push(this.compileFieldRead(childKey, fields[childKey], disableMappers, literalsFromRows, true, rows, [...path, childKey]));
+        children.push(this.compileFieldRead(childKey, fields[childKey], disableMappers, literalsFromRows, true, rows, path));
       }
 
       return { key, type: FieldType.NESTED, value, children };
@@ -8353,7 +8591,7 @@ ${joinClauses.join('\n')}`;
       }
 
       // The items across the result set, counted when a memo asks (see collectionItemsRead)
-      const itemCount = () => valuesAt(rows, path);
+      const itemCount = () => valuesAt(rows, [...parents, key]);
 
       if (value instanceof CollectionQueryBuilder && value.isSingleResult()) {
         return { key, type: FieldType.COLLECTION_SINGLE, value, collectionBuilder: value, itemCount };
@@ -8368,7 +8606,7 @@ ${joinClauses.join('\n')}`;
         key,
         type: FieldType.CTE_AGGREGATION,
         value,
-        itemReads: disableMappers ? undefined : aggregatedItemReads((value as any).__innerSelectionMetadata, () => valuesAt(rows, path)),
+        itemReads: disableMappers ? undefined : aggregatedItemReads((value as any).__innerSelectionMetadata, () => valuesAt(rows, [...parents, key])),
       };
     }
 
@@ -8401,39 +8639,7 @@ ${joinClauses.join('\n')}`;
 
     // FieldRef with potential mapper
     if (typeof value === 'object' && value !== null && '__fieldName' in value) {
-      if (disableMappers) {
-        return { key, type: FieldType.FIELD_REF_NO_MAPPER, value };
-      }
-
-      const cached = this.schema.columnMetadataCache?.get(value.__fieldName as string);
-      // A navigation's column — and a manually joined table's (see createJoinedTableMockRow) — reads
-      // through ITS mapper, also when the root has a column of the same name (whose mapper — or lack
-      // of one — it used to get)
-      const ownTable = value.__sourceTable === undefined || value.__sourceTable === this.schema.name;
-      const cachedMapper = ownTable ? (cached?.hasMapper ? cached.mapper : undefined) : value.__mapper;
-
-      if (cached && cachedMapper && typeof cachedMapper.fromDriver === 'function') {
-        return { key, type: FieldType.FIELD_REF_MAPPER, value, mapper: forResultSet(cachedMapper, rows.length) };
-      }
-
-      if (cached) {
-        // A numeric(p, s) zero read through a client that drops its scale gets it back
-        const zeroScale = ownTable && this.client.losesNumericZeroScale() ? numericZeroScaleMapper(cached.config) : undefined;
-
-        return zeroScale
-          ? { key, type: FieldType.FIELD_REF_MAPPER, value, mapper: zeroScale }
-          : { key, type: FieldType.FIELD_REF_NO_MAPPER, value };
-      }
-
-      // Not in root schema cache — check FieldRef's own mapper (a navigation's, a joined table's)
-      const fieldMapper = (value as any).__mapper;
-
-      if (fieldMapper && typeof fieldMapper.fromDriver === 'function') {
-        return { key, type: FieldType.FIELD_REF_MAPPER, value, mapper: forResultSet(fieldMapper, rows.length) };
-      }
-
-      // A navigation's (or joined table's) text column keeps its text: '01234' used to read back as the number 1234
-      return { key, type: FieldType.SIMPLE, value, coerce: coercesNumericText((value as any).__sqlType), keepNull: nested };
+      return this.compileColumnRead(key, value, disableMappers, nested, rows.length);
     }
 
     // A scalar subquery of ONE aggregate or read-typed fragment reads like that value (asSubquery('scalar'))
@@ -8449,6 +8655,43 @@ ${joinClauses.join('\n')}`;
 
     // Default: simple value
     return { key, type: FieldType.SIMPLE, value, coerce: true, keepNull: nested };
+  }
+
+  /** How a column reads back, see {@link compileFieldRead}. */
+  private compileColumnRead(key: string, value: any, disableMappers: boolean, nested: boolean, rowCount: number): FieldRead {
+    if (disableMappers) {
+      return { key, type: FieldType.FIELD_REF_NO_MAPPER, value };
+    }
+
+    const cached = this.schema.columnMetadataCache?.get(value.__fieldName as string);
+    // A navigation's column — and a manually joined table's (see createJoinedTableMockRow) — reads
+    // through ITS mapper, also when the root has a column of the same name (whose mapper — or lack
+    // of one — it used to get)
+    const ownTable = value.__sourceTable === undefined || value.__sourceTable === this.schema.name;
+    const cachedMapper = ownTable ? (cached?.hasMapper ? cached.mapper : undefined) : value.__mapper;
+
+    if (cached && cachedMapper && typeof cachedMapper.fromDriver === 'function') {
+      return { key, type: FieldType.FIELD_REF_MAPPER, value, mapper: forResultSet(cachedMapper, rowCount) };
+    }
+
+    if (cached) {
+      // A numeric(p, s) zero read through a client that drops its scale gets it back
+      const zeroScale = ownTable && this.client.losesNumericZeroScale() ? numericZeroScaleMapper(cached.config) : undefined;
+
+      return zeroScale
+        ? { key, type: FieldType.FIELD_REF_MAPPER, value, mapper: zeroScale }
+        : { key, type: FieldType.FIELD_REF_NO_MAPPER, value };
+    }
+
+    // Not in root schema cache — check FieldRef's own mapper (a navigation's, a joined table's)
+    const fieldMapper = (value as any).__mapper;
+
+    if (fieldMapper && typeof fieldMapper.fromDriver === 'function') {
+      return { key, type: FieldType.FIELD_REF_MAPPER, value, mapper: forResultSet(fieldMapper, rowCount) };
+    }
+
+    // A navigation's (or joined table's) text column keeps its text: '01234' used to read back as the number 1234
+    return { key, type: FieldType.SIMPLE, value, coerce: coercesNumericText((value as any).__sqlType), keepNull: nested };
   }
 
   /** Reads one value of a row as `read` says (see compileFieldRead). */
@@ -8704,7 +8947,22 @@ ${joinClauses.join('\n')}`;
   /**
    * Build aggregate query (count or exists)
    */
-  private buildAggregateQuery(context: QueryContext, type: 'count' | 'exists'): { sql: string; params: any[] } {
+  private buildAggregateStatement(context: QueryContext, type: 'count' | 'exists'): { sql: string; params: any[] } {
+    this.assertCountable(type);
+
+    if (!StatementCache.isEnabled()) {
+      return this.buildAggregateQuery(context, type);
+    }
+
+    return StatementCache.statement(this.schema, shape => {
+      shape.atom(type);
+      shape.atom(context.useJsonArrayAggregation);
+      this._writeShape(shape, undefined);
+    }, () => ({ ...this.buildAggregateQuery(context, type), nestedPaths: NO_NESTED_PATHS }));
+  }
+
+  /** Refuses a projection whose rows a count does not count. */
+  private assertCountable(type: 'count' | 'exists'): void {
     // The statement never renders the projection: it is evaluated — once — for the two guards only. A
     // selector that cannot run on the mock row (count() / exists() never evaluated it before 1.0.9) holds
     // neither a set-returning value nor an aggregate that could be seen, and counts as it always did
@@ -8735,7 +8993,9 @@ ${joinClauses.join('\n')}`;
         );
       }
     }
+  }
 
+  private buildAggregateQuery(context: QueryContext, type: 'count' | 'exists'): { sql: string; params: any[] } {
     return this.withNavigationPlan(
       undefined,
       this.whereCond,
@@ -8899,6 +9159,8 @@ ${joinClauses.join('\n')}`;
   asSubquery<TMode extends 'scalar' | 'array' | 'table' = 'table'>(
     mode: TMode = 'table' as TMode
   ): Subquery<TMode extends 'scalar' ? ResolveFieldRefs<TSelection> : TMode extends 'array' ? ResolveFieldRefs<TSelection>[] : ResolveCollectionResults<TSelection>, TMode> {
+    const selection = new SharedSelection(() => materializeMockSelection(this.selector(this._createMockRow())));
+
     // Create a function that builds the subquery SQL when called
     const sqlBuilder = (outerContext: SqlBuildContext & { tableAlias?: string }): string => {
       // A CTE this subquery carries that the enclosing statement does not declare is declared inside
@@ -8927,8 +9189,7 @@ ${joinClauses.join('\n')}`;
       };
 
       // Analyze the selector to extract nested queries
-      const mockRow = this._createMockRow();
-      const selectionResult = materializeMockSelection(this.selector(mockRow));
+      const selectionResult = selection.take();
 
       // Build the query
       const { sql } = this.buildQuery(selectionResult, context);
@@ -8940,21 +9201,27 @@ ${joinClauses.join('\n')}`;
     };
 
     // For table subqueries, preserve the selection metadata (includes SqlFragments with mappers)
-    let selectionMetadata: Record<string, any> | undefined;
-    if (mode === 'table') {
-      const mockRow = this._createMockRow();
-      selectionMetadata = materializeMockSelection(this.selector(mockRow));
-    }
+    const selectionMetadata = mode === 'table'
+      ? once((): Record<string, any> => materializeMockSelection(this.selector(this._createMockRow())))
+      : undefined;
 
     // A scalar subquery of ONE aggregate (or read-typed fragment) reads like it (see compileFieldRead)
-    const scalarRead = mode === 'scalar' ? scalarSubqueryRead(this.selector(this._createMockRow())) : undefined;
+    const scalarRead = mode === 'scalar' ? () => scalarSubqueryRead(selection.peek()) : undefined;
 
     // Extract outer field refs from the WHERE condition
     // These are field refs that reference tables other than this subquery's table
     // and need to be propagated to the outer query for JOIN detection
     const outerFieldRefs = this.extractOuterFieldRefs();
 
-    return new Subquery(sqlBuilder, mode, selectionMetadata, outerFieldRefs, scalarRead) as any;
+    const subquery = new Subquery(sqlBuilder, mode, selectionMetadata, outerFieldRefs, scalarRead) as any;
+    subquery._shapeWriter = (shape: StatementShape): void => {
+      const typedConstants = shape.typedConstants;
+      shape.typedConstants = true;
+      this._writeShape(shape, () => selection.read());
+      shape.typedConstants = typedConstants;
+    };
+
+    return subquery;
   }
 
   /**
@@ -9389,115 +9656,143 @@ export function collectionItemsReader(
       : items => items;
   }
 
-  // Use pre-cached column metadata from target schema
-  // This avoids repeated column.build() calls for each item
-  const columnCache = targetSchema.columnMetadataCache;
+  const readItem = itemReader(selectedFieldConfigs, targetSchema.columnMetadataCache, schemaRegistryForItems, applyLiterals, itemTotal);
 
-  // Build alias-to-field-info mapping from selected field configs
-  // This allows us to find the correct mapper when:
-  // 1. alias differs from property name (e.g., reservationExpiry: i.expiresAt)
-  // 2. field comes from navigation (e.g., customerBirthdate: i.member.birthdate)
-  interface FieldMapperInfo {
-    propertyName: string;
-    sourceTable?: string;  // If set, look up mapper from this table's schema
-  }
-  const aliasToFieldInfo = new Map<string, FieldMapperInfo>();
-  if (selectedFieldConfigs) {
-    for (const field of selectedFieldConfigs) {
-      if (field.propertyName) {
-        aliasToFieldInfo.set(field.alias, {
-          propertyName: field.propertyName,
-          sourceTable: field.sourceTable,
-        });
-      }
-    }
-  }
-
-  // Pre-build mapper cache for all fields (including navigation fields)
-  // This avoids repeated schema lookups per item
-  const mapperCache = new Map<string, any>();  // alias -> mapper
-  for (const [alias, fieldInfo] of aliasToFieldInfo) {
-    const mapper = selectedFieldMapper(fieldInfo, columnCache, schemaRegistryForItems);
-    if (mapper) {
-      mapperCache.set(alias, mapper);
-    }
-  }
-
-  // An expression's own mapper (`sql\`…\`.mapWith(...)`); it used to be ignored in a collection
-  for (const field of selectedFieldConfigs ?? []) {
-    if (field.mapper) {
-      mapperCache.set(field.alias, field.mapper);
-    }
-  }
-
-  // Also add direct property matches from target schema (when no alias mapping) — never for a
-  // field the projection describes as something else (an expression, a literal, a nested object):
-  // under a mapped column's NAME it used to go through that column's mapper
-  const describedAliases = new Set((selectedFieldConfigs ?? []).map(field => field.alias));
-  if (columnCache) {
-    for (const [propertyName, cached] of columnCache) {
-      if (!mapperCache.has(propertyName) && !describedAliases.has(propertyName) && cached.hasMapper) {
-        mapperCache.set(propertyName, cached.mapper);
-      }
-    }
-  }
-
-  // Each field's mapper as this reader's result set reads through it (a type declared immutable: its memo)
-  for (const [alias, mapper] of mapperCache) {
-    mapperCache.set(alias, forResultSet(mapper, itemTotal));
-  }
-
-  // Literals and nested objects of the projection read through their own field configs
-  const readsFields = hasFieldReads(selectedFieldConfigs, applyLiterals);
-  const fieldMappers: FieldMappers = { byField: new Map(), itemCount: itemTotal };
-
-  // Build cache of nested collection info (fields that are themselves nested collections)
-  // This is used for recursive transformation of nested collection results
-  const nestedCollectionCache = new Map<string, { targetTable: string; selectedFieldConfigs?: SelectedField[]; isSingleResult?: boolean; flattenResultType?: 'number' | 'string'; scalarAlias?: string }>();
-  if (selectedFieldConfigs) {
-    for (const field of selectedFieldConfigs) {
-      if (field.nestedCollectionInfo) {
-        nestedCollectionCache.set(field.alias, field.nestedCollectionInfo);
-      }
-    }
-  }
-
-  // Get schema registry for nested collection transformation
-  const schemaRegistry = collectionBuilder.getSchemaRegistry() || fallbackRegistry;
-
-  // The read of each nested collection's values, built the first time one is read
-  const nestedReads = new Map<string, (value: any) => any>();
-
-  // Transform items using pre-built mapper cache
   return (items: any[]): any[] => {
     const results: any[] = new Array(items.length);
     let i = items.length;
     while (i--) {
-      const item = items[i];
-      const transformedItem: any = {};
-      for (const key in item) {
-        const value = item[key];
-        const mapper = mapperCache.get(key);
-        if (mapper) {
-          transformedItem[key] = mapper.fromDriver(value);
-        } else {
-          // Check if this field is a nested collection that needs recursive transformation
-          const nestedInfo = nestedCollectionCache.get(key);
-          if (nestedInfo && value !== null && value !== undefined && schemaRegistry) {
-            let nestedRead = nestedReads.get(key);
-            if (nestedRead === undefined) {
-              nestedRead = nestedCollectionValueReader(nestedInfo, schemaRegistry, applyLiterals);
-              nestedReads.set(key, nestedRead);
-            }
-            transformedItem[key] = nestedRead(value);
-          } else {
-            transformedItem[key] = value;
-          }
-        }
-      }
-      results[i] = readsFields ? applyFieldReads(transformedItem, selectedFieldConfigs, columnCache, schemaRegistry, fieldMappers, true, applyLiterals) : transformedItem;
+      results[i] = readItem(items[i]);
     }
     return results;
+  };
+}
+
+/** A property of a collection's items that is a collection of its own. */
+type NestedCollection = NonNullable<SelectedField['nestedCollectionInfo']>;
+
+/** What a collection's projection says about reading its items — the same for every result set. */
+interface ItemFields {
+  /** The mapper a property reads through, where it has one. */
+  readonly mappers: ReadonlyMap<string, any>;
+  /** Whether one of them shares its values within a result set (see forResultSet). */
+  readonly shares: boolean;
+  /** The properties that are collections. */
+  readonly collections: ReadonlyMap<string, NestedCollection> | undefined;
+  /** Whether literals and nested objects of the projection read through their own field configs. */
+  readonly readsFields: boolean;
+}
+
+/**
+ * {@link ItemFields} by the projection they were made of. A statement the StatementCache keeps hands the same
+ * projection to every query it serves (see CollectionQueryBuilder._readPlan); any other one is gone with its query.
+ */
+const itemFieldsOfKept = new WeakMap<readonly SelectedField[], {
+  readonly columnCache: TableSchema['columnMetadataCache'];
+  readonly schemaRegistry: Map<string, TableSchema> | undefined;
+  readonly applyLiterals: boolean;
+  readonly fields: ItemFields;
+}>();
+
+function itemFieldsOf(
+  projection: SelectedField[] | undefined,
+  columnCache: TableSchema['columnMetadataCache'],
+  schemaRegistry: Map<string, TableSchema> | undefined,
+  applyLiterals: boolean
+): ItemFields {
+  const known = projection === undefined ? undefined : itemFieldsOfKept.get(projection);
+
+  if (known !== undefined && known.columnCache === columnCache && known.schemaRegistry === schemaRegistry && known.applyLiterals === applyLiterals) {
+    return known.fields;
+  }
+
+  // By alias: a column under another name (`reservationExpiry: i.expiresAt`), a navigation's column
+  // (`customerBirthdate: i.member.birthdate`), an expression with a mapper of its own (`sql\`…\`.mapWith(...)`)
+  const mappers = new Map<string, any>();
+  const described = new Set<string>();
+  let collections: Map<string, NestedCollection> | undefined;
+
+  for (const field of projection ?? []) {
+    const mapper = field.mapper ?? selectedFieldMapper(field, columnCache, schemaRegistry);
+    described.add(field.alias);
+
+    if (mapper) {
+      mappers.set(field.alias, mapper);
+    }
+
+    if (field.nestedCollectionInfo) {
+      (collections ??= new Map()).set(field.alias, field.nestedCollectionInfo);
+    }
+  }
+
+  // Also the columns of the target table by their own name — never for a field the projection describes as
+  // something else (an expression, a literal, a nested object): under a mapped column's NAME it used to go
+  // through that column's mapper
+  for (const [propertyName, cached] of columnCache ?? []) {
+    if (cached.hasMapper && !described.has(propertyName)) {
+      mappers.set(propertyName, cached.mapper);
+    }
+  }
+
+  const fields: ItemFields = {
+    mappers,
+    shares: [...mappers.values()].some(sharesValues),
+    collections,
+    readsFields: hasFieldReads(projection, applyLiterals),
+  };
+
+  if (projection !== undefined && StatementCache.isEnabled()) {
+    itemFieldsOfKept.set(projection, { columnCache, schemaRegistry, applyLiterals, fields });
+  }
+
+  return fields;
+}
+
+/** Reads one item of a collection into an object of its own, for ONE result set with `itemCount` items (see forResultSet). */
+function itemReader(
+  projection: SelectedField[] | undefined,
+  columnCache: TableSchema['columnMetadataCache'],
+  schemaRegistry: Map<string, TableSchema> | undefined,
+  applyLiterals: boolean,
+  itemCount: ValueCount
+): (item: any) => any {
+  const { mappers: declared, shares, collections, readsFields } = itemFieldsOf(projection, columnCache, schemaRegistry, applyLiterals);
+  // Each field's mapper as this reader's result set reads through it (a type declared immutable: its memo)
+  const mappers = shares ? new Map([...declared].map(([alias, mapper]) => [alias, forResultSet(mapper, itemCount)] as const)) : declared;
+  const fieldMappers: FieldMappers | undefined = readsFields ? { byField: new Map(), itemCount } : undefined;
+  // The read of each nested collection's values, built the first time one is read
+  let collectionReads: Map<string, (value: any) => any> | undefined;
+
+  return (item: any): any => {
+    const read: any = {};
+
+    for (const key in item) {
+      const value = item[key];
+      const mapper = mappers.get(key);
+
+      if (mapper !== undefined) {
+        read[key] = mapper.fromDriver(value);
+        continue;
+      }
+
+      const collection = collections === undefined || value === null || value === undefined ? undefined : collections.get(key);
+
+      if (collection === undefined || schemaRegistry === undefined) {
+        read[key] = value;
+        continue;
+      }
+
+      let readCollection = collectionReads?.get(key);
+
+      if (readCollection === undefined) {
+        readCollection = nestedCollectionValueReader(collection, schemaRegistry, applyLiterals);
+        (collectionReads ??= new Map()).set(key, readCollection);
+      }
+
+      read[key] = readCollection(value);
+    }
+
+    return fieldMappers !== undefined ? applyFieldReads(read, projection, columnCache, schemaRegistry, fieldMappers, true, applyLiterals) : read;
   };
 }
 
@@ -9550,6 +9845,53 @@ function selectedFieldMapper(
 
   return cached?.hasMapper ? cached.mapper : undefined;
 }
+
+/**
+ * The fields of a kept collection as another query of its shape reads them: with its own mappers and constants where
+ * they are not the same objects. A field nothing changes for stays the same object. @internal
+ */
+const substitutedReads = (fields: SelectedField[], substitutes: ReadonlyMap<unknown, unknown>): SelectedField[] => {
+  let copies: SelectedField[] | undefined;
+
+  for (let i = 0; i < fields.length; i++) {
+    const field = fields[i];
+    const copy = substitutedRead(field, substitutes);
+
+    if (copy !== field) {
+      copies ??= fields.slice();
+      copies[i] = copy;
+    }
+  }
+
+  return copies ?? fields;
+};
+
+/** One field of {@link substitutedReads}. */
+const substitutedRead = (field: SelectedField, substitutes: ReadonlyMap<unknown, unknown>): SelectedField => {
+  if (field.literal !== undefined) {
+    return substitutes.has(field.literal.value) ? { ...field, literal: { value: substitutes.get(field.literal.value) } } : field;
+  }
+
+  if (field.mapper !== undefined) {
+    return substitutes.has(field.mapper) ? { ...field, mapper: substitutes.get(field.mapper) as SelectedField['mapper'] } : field;
+  }
+
+  if (field.nested !== undefined) {
+    const nested = substitutedReads(field.nested, substitutes);
+
+    return nested === field.nested ? field : { ...field, nested };
+  }
+
+  const collection = field.nestedCollectionInfo;
+
+  if (collection?.selectedFieldConfigs === undefined) {
+    return field;
+  }
+
+  const items = substitutedReads(collection.selectedFieldConfigs, substitutes);
+
+  return items === collection.selectedFieldConfigs ? field : { ...field, nestedCollectionInfo: { ...collection, selectedFieldConfigs: items } };
+};
 
 /** Whether a collection projection has fields the item mapping reads by their configs (literals, nested objects). */
 function hasFieldReads(fields: SelectedField[] | undefined, applyLiterals: boolean = true): boolean {
@@ -9607,7 +9949,7 @@ function applyFieldReads(
  * result set: a mapper declared `immutable` shares its values across them (forResultSet).
  */
 function nestedCollectionValueReader(
-  nestedInfo: { targetTable: string; selectedFieldConfigs?: SelectedField[]; isSingleResult?: boolean; flattenResultType?: 'number' | 'string'; scalarAlias?: string },
+  nestedInfo: NestedCollection,
   schemaRegistry: Map<string, TableSchema>,
   applyLiterals: boolean = true
 ): (value: any) => any {
@@ -9641,83 +9983,9 @@ function nestedCollectionValueReader(
     return value => value;  // No schema info, return as-is
   }
 
-  const columnCache = nestedSchema.columnMetadataCache;
-  const selectedFieldConfigs = nestedInfo.selectedFieldConfigs;
-
-  // Build mapper cache for nested collection fields
-  const mapperCache = new Map<string, any>();
-
-  // First, add mappers from selected field configs (for aliased/navigation fields, and an
-  // expression's own `mapWith`)
-  if (selectedFieldConfigs) {
-    for (const field of selectedFieldConfigs) {
-      const mapper = field.mapper ?? selectedFieldMapper(field, columnCache, schemaRegistry);
-      if (mapper) {
-        mapperCache.set(field.alias, mapper);
-      }
-    }
-  }
-
-  // Also add direct property matches from target schema — never for a field the projection
-  // describes as something else (see transformCollectionItemsOf)
-  const describedAliases = new Set((selectedFieldConfigs ?? []).map(field => field.alias));
-  for (const [propertyName, cached] of columnCache) {
-    if (!mapperCache.has(propertyName) && !describedAliases.has(propertyName) && cached.hasMapper) {
-      mapperCache.set(propertyName, cached.mapper);
-    }
-  }
-
-  // Each field's mapper as this reader's result set reads through it (a type declared immutable: its memo — over
-  // items whose number across the result set is not known)
-  for (const [alias, mapper] of mapperCache) {
-    mapperCache.set(alias, forResultSet(mapper));
-  }
-
-  // Literals and nested objects of the projection read through their own field configs
-  const readsFields = hasFieldReads(selectedFieldConfigs, applyLiterals);
-  const fieldMappers: FieldMappers = { byField: new Map(), itemCount: undefined };
-
-  // Build cache for any deeply nested collections
-  const deeplyNestedCache = new Map<string, { targetTable: string; selectedFieldConfigs?: SelectedField[]; isSingleResult?: boolean; flattenResultType?: 'number' | 'string'; scalarAlias?: string }>();
-  if (selectedFieldConfigs) {
-    for (const field of selectedFieldConfigs) {
-      if (field.nestedCollectionInfo) {
-        deeplyNestedCache.set(field.alias, field.nestedCollectionInfo);
-      }
-    }
-  }
-
-  // The read of each deeply nested collection's values, built the first time one is read
-  const deepNestedReads = new Map<string, (value: any) => any>();
-
-  // Transform the value(s)
-  const transformItem = (item: any): any => {
-    if (item === null || item === undefined) {
-      return item;
-    }
-    const transformedItem: any = {};
-    for (const key in item) {
-      const fieldValue = item[key];
-      const mapper = mapperCache.get(key);
-      if (mapper) {
-        transformedItem[key] = mapper.fromDriver(fieldValue);
-      } else {
-        // Check for deeply nested collections
-        const deepNestedInfo = deeplyNestedCache.get(key);
-        if (deepNestedInfo && fieldValue !== null && fieldValue !== undefined) {
-          let deepNestedRead = deepNestedReads.get(key);
-          if (deepNestedRead === undefined) {
-            deepNestedRead = nestedCollectionValueReader(deepNestedInfo, schemaRegistry, applyLiterals);
-            deepNestedReads.set(key, deepNestedRead);
-          }
-          transformedItem[key] = deepNestedRead(fieldValue);
-        } else {
-          transformedItem[key] = fieldValue;
-        }
-      }
-    }
-    return readsFields ? applyFieldReads(transformedItem, selectedFieldConfigs, columnCache, schemaRegistry, fieldMappers, true, applyLiterals) : transformedItem;
-  };
+  // How many items there are across the result set is not known
+  const readItem = itemReader(nestedInfo.selectedFieldConfigs, nestedSchema.columnMetadataCache, schemaRegistry, applyLiterals, undefined);
+  const transformItem = (item: any): any => (item === null || item === undefined ? item : readItem(item));
 
   if (nestedInfo.isSingleResult) {
     // Single item (firstOrDefault)
@@ -10266,7 +10534,7 @@ export class ReferenceQueryBuilder<TItem = any> {
         }
       }
 
-      return mintReferenceMockRow(prototype, chainId);
+      return mintMockRow(prototype, chainId);
     } else {
       // Fallback: use the shared nested proxy that supports deep property access
       return createNestedFieldRefProxy(this.getAlias());
@@ -10332,22 +10600,33 @@ export class ReferenceQueryBuilder<TItem = any> {
 
     for (const [colName, dbColumnName] of columnNameMap) {
       const mapper = columnMappers[colName];
+      const sqlType = columnSqlTypes[colName];
+      const column = sharedColumn({
+        __fieldName: colName,
+        __dbColumnName: dbColumnName,
+        __tableAlias: tableAlias,
+        __sourceTable: sourceTable,
+        __mapper: mapper,
+        __sqlType: sqlType,
+        __navigationAliases: navigationAliases,
+        __joinPath: joinPath,
+      });
       descriptors[colName] = {
         get(this: any) {
-          const slots: MockRowSlots = this;
-          const fieldRefCache = slots[MOCK_ROW_FIELD_REFS] ??= {};
-          let cached = fieldRefCache[colName];
+          const { refs, chainId } = slotsOf(this);
+          let cached = refs[colName];
           if (!cached) {
-            cached = fieldRefCache[colName] = {
+            cached = refs[colName] = {
               __fieldName: colName,
               __dbColumnName: dbColumnName,
               __tableAlias: tableAlias,  // Alias for SQL generation
-              // Identity of the query this navigation hangs off — see mintReferenceMockRow.
-              __chainId: slots[MOCK_ROW_CHAIN_ID],
+              // Identity of the query this navigation hangs off — see mintMockRow.
+              __chainId: chainId,
               __sourceTable: sourceTable,  // Actual table name for mapper lookup
               __mapper: mapper,  // Include mapper for toDriver transformation in conditions
-              __sqlType: columnSqlTypes[colName],  // Column SQL type — lets flag* emit width-exact mask casts
+              __sqlType: sqlType,  // Column SQL type — lets flag* emit width-exact mask casts
               __navigationAliases: navigationAliases,  // All intermediate navigation aliases for JOIN resolution
+              __column: column,
             };
             if (joinPath !== undefined) {
               cached.__joinPath = joinPath;
@@ -10384,8 +10663,8 @@ export class ReferenceQueryBuilder<TItem = any> {
           // Non-enumerable to prevent Object.entries triggering getters (avoids stack overflow)
           descriptors[relName] = {
             get(this: any) {
-              const slots: MockRowSlots = this;
-              const navCache = slots[MOCK_ROW_NAV_CACHE] ??= {};
+              const slots = slotsOf(this);
+              const navCache = slots.navigations ??= {};
               // Memoize per row: selectors revisit the same navigation repeatedly
               // (aggregates, predicates), and each fresh visit used to rebuild the
               // whole sub-graph. BUT never hand a builder out again once an in-place
@@ -10413,7 +10692,7 @@ export class ReferenceQueryBuilder<TItem = any> {
                   relConfig.matches
                 );
                 // The row that minted it (see CollectionQueryBuilder.mintedBy)
-                cached.mintedBy = slots;
+                cached.mintedBy = this;
               }
               return cached;
             },
@@ -10427,12 +10706,12 @@ export class ReferenceQueryBuilder<TItem = any> {
           const holder: MockPrototypeHolder = {};
           descriptors[relName] = {
             get(this: any) {
-              const slots: MockRowSlots = this;
-              const navCache = slots[MOCK_ROW_NAV_CACHE] ??= {};
+              const slots = slotsOf(this);
+              const navCache = slots.navigations ??= {};
               let cached = navCache[relName];
               if (cached === undefined) {
                 if (holder.prototype !== undefined && MockRowCache.isEnabled()) {
-                  cached = navCache[relName] = mintReferenceMockRow(holder.prototype, slots[MOCK_ROW_CHAIN_ID]);
+                  cached = navCache[relName] = mintMockRow(holder.prototype, slots.chainId);
                 } else {
                   const refBuilder = new ReferenceQueryBuilder(
                     relName,
@@ -10446,7 +10725,7 @@ export class ReferenceQueryBuilder<TItem = any> {
                     parentSourceAlias ? tableAlias : '',  // Only set source if tracking path
                     explicitParent ? explicitNavigationAlias(tableAlias, relName) : undefined
                   );
-                  cached = navCache[relName] = refBuilder.createMockTargetRow(holder, slots[MOCK_ROW_CHAIN_ID]);
+                  cached = navCache[relName] = refBuilder.createMockTargetRow(holder, slots.chainId);
                 }
               }
               return cached;
@@ -10561,6 +10840,35 @@ const LATERAL_NAVIGATION = Symbol('linkgressLateralNavigation');
 const lateralNavigationTarget = (relation: any, registry: Map<string, TableSchema> | undefined): TableSchema | undefined =>
   registry?.get(relation.targetTable) ?? relation.targetTableBuilder?.build();
 
+/** What the rows of one table have in common (see lateralNavigationRow), with the registry its relations are looked up in. */
+const lateralNavigationPrototypes = new WeakMap<TableSchema, { registry: Map<string, TableSchema> | undefined; prototype: object }>();
+
+/** One getter per relation of `schema`. */
+const lateralNavigationPrototype = (schema: TableSchema, registry: Map<string, TableSchema> | undefined): object => {
+  const known = lateralNavigationPrototypes.get(schema);
+
+  if (known !== undefined && known.registry === registry) {
+    return known.prototype;
+  }
+
+  const prototype = {};
+
+  for (const name of Object.keys(schema.relations ?? {})) {
+    Object.defineProperty(prototype, name, {
+      enumerable: true,
+      get(this: Record<symbol, unknown>) {
+        const path = this[LATERAL_NAVIGATION];
+
+        return lateralNavigationRow(lateralNavigationTarget(schema.relations[name], registry), path === undefined ? name : `${path}.${name}`, registry);
+      },
+    });
+  }
+
+  lateralNavigationPrototypes.set(schema, { registry, prototype });
+
+  return prototype;
+};
+
 /**
  * The row `lateralJoin()`'s selector runs on: one property per relation of `schema` (nothing else), each
  * reading as that relation's path (`[LATERAL_NAVIGATION]`) and as a row of the same kind for the relation's
@@ -10572,15 +10880,8 @@ const lateralNavigationRow = (
   path: string | undefined,
   registry: Map<string, TableSchema> | undefined,
 ): Record<string | symbol, unknown> => {
-  const row: Record<string | symbol, unknown> = path === undefined ? {} : { [LATERAL_NAVIGATION]: path };
-  const relations = schema?.relations ?? {};
-
-  for (const name of Object.keys(relations)) {
-    Object.defineProperty(row, name, {
-      enumerable: true,
-      get: () => lateralNavigationRow(lateralNavigationTarget(relations[name], registry), path === undefined ? name : `${path}.${name}`, registry),
-    });
-  }
+  const row = schema === undefined ? {} : Object.create(lateralNavigationPrototype(schema, registry));
+  row[LATERAL_NAVIGATION] = path;
 
   return row;
 };
@@ -10658,7 +10959,7 @@ const lateralNavigationJoinOf = (
 
 /**
  * The paths `lateralJoin()` opted in, of each query whose statement is being built, by the chain of its row
- * (MOCK_ROW_CHAIN_ID — a root query's, or a collection's for its items), with the name that row's navigations
+ * (the chain in its slots — a root query's, or a collection's for its items), with the name that row's navigations
  * join from (`anchor`: the root's table, the collection's item table). A collection reached through such a
  * path joins it anew in its own subquery, and probes there the hops the query probes (see
  * CollectionQueryBuilder.probedNavigationPath). An entry lives while its query is built (see withProbedPaths):
@@ -10721,25 +11022,22 @@ const adoptMockRow = (row: unknown, chainId: number, seen: Set<object> = new Set
   }
 
   seen.add(row);
-  const slots = row as MockRowSlots;
-  slots[MOCK_ROW_CHAIN_ID] = chainId;
+  const slots: MockRowSlots | undefined = (row as any)[MOCK_ROW_SLOTS];
 
-  const refs = slots[MOCK_ROW_FIELD_REFS];
-  if (refs !== undefined) {
-    for (const key in refs) {
-      if (refs[key] !== null && typeof refs[key] === 'object') {
-        refs[key].__chainId = chainId;
-      }
-    }
+  if (slots === undefined) {
+    return;
   }
 
-  const navigations = slots[MOCK_ROW_NAV_CACHE];
-  if (navigations !== undefined) {
-    for (const key in navigations) {
-      // A collection of a reference row keeps the chain it was built with
-      if (!(navigations[key] instanceof CollectionQueryBuilder)) {
-        adoptMockRow(navigations[key], chainId, seen);
-      }
+  slots.chainId = chainId;
+
+  for (const key in slots.refs) {
+    slots.refs[key].__chainId = chainId;
+  }
+
+  for (const key in slots.navigations) {
+    // A collection of a reference row keeps the chain it was built with
+    if (!(slots.navigations[key] instanceof CollectionQueryBuilder)) {
+      adoptMockRow(slots.navigations[key], chainId, seen);
     }
   }
 };
@@ -10754,13 +11052,11 @@ const mapRowTree = (row: unknown, alias: string, into: Map<object, string>): voi
   }
 
   into.set(row, alias);
-  const navigations = (row as MockRowSlots)[MOCK_ROW_NAV_CACHE];
+  const navigations = ((row as any)[MOCK_ROW_SLOTS] as MockRowSlots | undefined)?.navigations;
 
-  if (navigations !== undefined) {
-    for (const key in navigations) {
-      if (!(navigations[key] instanceof CollectionQueryBuilder)) {
-        mapRowTree(navigations[key], alias, into);
-      }
+  for (const key in navigations) {
+    if (!(navigations[key] instanceof CollectionQueryBuilder)) {
+      mapRowTree(navigations[key], alias, into);
     }
   }
 };
@@ -10918,7 +11214,7 @@ export class CollectionQueryBuilder<TItem = any> {
    * flattening through it was refused as a collection "of another row".
    */
   get mintedChainId(): number | string | undefined {
-    return this.mintedBy === undefined ? undefined : (this.mintedBy as MockRowSlots)[MOCK_ROW_CHAIN_ID];
+    return ((this.mintedBy as any)?.[MOCK_ROW_SLOTS] as MockRowSlots | undefined)?.chainId;
   }
 
   // Performance: Cache the mock item to avoid recreating it
@@ -11201,13 +11497,8 @@ export class CollectionQueryBuilder<TItem = any> {
         () => Object.defineProperties({}, this.buildMockItemDescriptors()),
       );
 
-      const mock: any = Object.create(prototype);
-      mock[MOCK_ROW_FIELD_REFS] = {};
-      mock[MOCK_ROW_CHAIN_ID] = this.chainId;
-
       // Cache the mock for reuse
-      this._cachedMockItem = mock;
-      return mock;
+      return (this._cachedMockItem = mintMockRow(prototype, this.chainId));
     } else {
       // Fallback: use the shared nested proxy that supports deep property access
       return createNestedFieldRefProxy(this.targetTable);
@@ -11242,17 +11533,18 @@ export class CollectionQueryBuilder<TItem = any> {
     const descriptors: PropertyDescriptorMap = {};
     for (const [colName, dbColumnName] of columnNameMap) {
       const mapper = columnMeta.get(colName)?.mapper;
+      const column = sharedColumn({ __fieldName: colName, __dbColumnName: dbColumnName, __tableAlias: tableAlias, [ITEM_COLUMN_MAPPER]: mapper });
       descriptors[colName] = {
         get(this: any) {
-          const slots: MockRowSlots = this;
-          const fieldRefCache = slots[MOCK_ROW_FIELD_REFS] ??= {};
-          let cached = fieldRefCache[colName];
+          const { refs, chainId } = slotsOf(this);
+          let cached = refs[colName];
           if (!cached) {
-            cached = fieldRefCache[colName] = {
+            cached = refs[colName] = {
               __fieldName: colName,
               __dbColumnName: dbColumnName,
               __tableAlias: tableAlias,  // Include table alias for unambiguous references
-              __chainId: slots[MOCK_ROW_CHAIN_ID],  // This collection's identity — see chainId
+              __chainId: chainId,  // This collection's identity — see chainId
+              __column: column,
             };
             if (mapper) {
               cached[ITEM_COLUMN_MAPPER] = mapper;  // read by a direct comparison and by min() / max() only
@@ -11309,14 +11601,14 @@ export class CollectionQueryBuilder<TItem = any> {
               // Instead, pass undefined and let ReferenceQueryBuilder look it up from registry
               // One mock target row per ITEM row and relation: a selector that reads
               // `it.product.*` fifteen times used to mint fifteen builders and rows.
-              const slots: MockRowSlots = this;
-              const navCache = slots[MOCK_ROW_NAV_CACHE] ??= {};
+              const slots = slotsOf(this);
+              const navCache = slots.navigations ??= {};
               const cachedRow = navCache[relName];
               if (cachedRow !== undefined) {
                 return cachedRow;
               }
               if (holder.prototype !== undefined && MockRowCache.isEnabled()) {
-                return (navCache[relName] = mintReferenceMockRow(holder.prototype, slots[MOCK_ROW_CHAIN_ID]));
+                return (navCache[relName] = mintMockRow(holder.prototype, slots.chainId));
               }
               const refBuilder = new ReferenceQueryBuilder(
                 relName,
@@ -11329,7 +11621,7 @@ export class CollectionQueryBuilder<TItem = any> {
                 [],  // Empty navigation path - this is the first reference in the chain
                 targetTable  // Source alias is this collection's target table
               );
-              return (navCache[relName] = refBuilder.createMockTargetRow(holder, slots[MOCK_ROW_CHAIN_ID]));
+              return (navCache[relName] = refBuilder.createMockTargetRow(holder, slots.chainId));
             },
             enumerable: false,
             configurable: true,
@@ -12320,6 +12612,130 @@ export class CollectionQueryBuilder<TItem = any> {
     return this.evaluatedSelection.result;
   }
 
+  /** @internal */
+  _readPlan(): { fields: SelectedField[] | undefined; alias: string | undefined } {
+    return { fields: this._selectedFieldConfigs, alias: this.scalarSelectionAlias };
+  }
+
+  /** @internal */
+  _adoptReadPlan(plan: { fields: SelectedField[] | undefined; alias: string | undefined }, substitutes?: ReadonlyMap<unknown, unknown>): void {
+    this._selectedFieldConfigs = plan.fields === undefined || substitutes === undefined ? plan.fields : substitutedReads(plan.fields, substitutes);
+    this.scalarSelectionAlias = plan.alias;
+  }
+
+  /** Writes down everything this collection's SQL depends on, see StatementShape. @internal */
+  writeShape(shape: StatementShape): void {
+    if (this.innerProjection) {
+      shape.refuse('selectMany() of a projected collection');
+      return;
+    }
+
+    shape.atom(this.constructor);
+    shape.chain(this.chainId);
+    shape.chain(this.mintedChainId);
+    shape.atom(this.relationName);
+    shape.atom(this.targetTable);
+    shape.atom(this.targetTableSchema);
+    shape.atom(this.foreignKey);
+    shape.names(this.foreignKeys);
+    shape.names(this.matches);
+    shape.atom(this.sourceTable);
+    shape.atom(this.schemaRegistry);
+    shape.atom(this.limitValue);
+    shape.atom(this.offsetValue);
+    shape.atom(this.asName);
+    shape.atom(this.isMarkedAsList);
+    shape.atom(this.isDistinct);
+    shape.atom(this.aggregationType);
+    shape.atom(this.flattenResultType);
+    shape.atom(this.itemRelationName);
+    shape.path(this.navigationPath);
+    shape.names(this.lateralNavigations);
+
+    if (this.whereCond) {
+      shape.node(this.whereCond);
+    } else {
+      shape.atom('§all');
+    }
+
+    this.writeOrderKeys(shape, this.orderByFields);
+    this.writeOrderKeys(shape, this.itemBaseOrder);
+    shape.known(this.mintedBy);
+    shape.atom(this.hops.length);
+
+    for (const hop of this.hops) {
+      const rows = new Map<object, string>();
+      mapRowTree(hop.item, '', rows);
+
+      for (const row of rows.keys()) {
+        shape.first(row);
+      }
+
+      shape.atom(rows.size);
+      shape.atom(hop.table);
+      shape.atom(hop.schema);
+      shape.atom(hop.tableSchema);
+      shape.atom(hop.relationName);
+      shape.names(hop.foreignKeys);
+      shape.names(hop.matches);
+      shape.path(hop.path);
+      this.writeConstraints(shape, hop.constraints);
+    }
+
+    this.writeConstraints(shape, this.itemConstraints);
+    shape.mapper(this.getAggregateReadMapper());
+
+    shape.collection(this as ShapedCollection, () => {
+      if (this.selector) {
+        const typedConstants = shape.typedConstants;
+        shape.typedConstants = typedConstants || this.flattenResultType !== undefined;
+        writeValueShape(shape, this.evaluateSelector());
+        shape.typedConstants = typedConstants;
+      } else {
+        shape.atom('§all');
+      }
+    });
+  }
+
+  private writeConstraints(shape: StatementShape, constraints: readonly LevelConstraint[]): void {
+    shape.atom(constraints.length);
+
+    for (const { where, rank } of constraints) {
+      if (rank === undefined) {
+        shape.node(where);
+        continue;
+      }
+
+      shape.atom(rank.partition);
+      shape.atom(rank.limit);
+      shape.atom(rank.offset);
+      shape.atom(rank.relationName);
+      this.writeOrderKeys(shape, rank.orderBy);
+    }
+  }
+
+  private writeOrderKeys(shape: StatementShape, keys: readonly CollectionOrderKey[]): void {
+    shape.atom(keys.length);
+
+    for (const key of keys) {
+      shape.atom(key.field);
+      shape.atom(key.direction);
+      shape.atom(key.table);
+
+      if (key.ref !== undefined) {
+        shape.ref(key.ref);
+      } else {
+        shape.atom(-1);
+      }
+
+      if (key.fragment !== undefined) {
+        shape.node(key.fragment);
+      } else {
+        shape.atom(-1);
+      }
+    }
+  }
+
   /**
    * Build SQL for this collection as a correlated subquery — the form it takes inside a condition
    * or a `sql` fragment.
@@ -12396,7 +12812,7 @@ export class CollectionQueryBuilder<TItem = any> {
   private probedNavigationPath(): NavigationJoin[] {
     const path = this.navigationPath;
     // The chain of the row the path starts from: the row that minted us carries it, and our path starts from
-    // the row of that same query (see mintReferenceMockRow)
+    // the row of that same query (see mintMockRow)
     const chain = path.length === 0 || probedPathsInBuild.size === 0 ? undefined : this.mintedChainId;
     const probes = chain === undefined ? undefined : probedPathsInBuild.get(chain);
 
@@ -12847,20 +13263,9 @@ export class CollectionQueryBuilder<TItem = any> {
     }
 
     const restores: Array<() => void> = [];
-    const rename = (row: MockRowSlots, alias: string, navigationAliasesOfRow: string[] | undefined): void => {
-      const refs = row[MOCK_ROW_FIELD_REFS];
-
-      if (refs === undefined) {
-        return;
-      }
-
-      for (const key in refs) {
-        const ref = refs[key];
-
-        if (ref === null || typeof ref !== 'object') {
-          continue;
-        }
-
+    const rename = (slots: MockRowSlots | undefined, alias: string, navigationAliasesOfRow: string[] | undefined): void => {
+      for (const key in slots?.refs) {
+        const ref = slots!.refs[key];
         const previousAlias = ref.__tableAlias;
         const previousNavigationAliases = ref.__navigationAliases;
         ref.__tableAlias = alias;
@@ -12882,18 +13287,15 @@ export class CollectionQueryBuilder<TItem = any> {
         continue;
       }
 
-      rename(hop.item as MockRowSlots, aliases[hopIndex], undefined);
+      const itemSlots: MockRowSlots | undefined = (hop.item as any)[MOCK_ROW_SLOTS];
+      rename(itemSlots, aliases[hopIndex], undefined);
 
       // The reference rows reached from the hop's item, depth first: each one's refs, and its join
-      const walk = (row: MockRowSlots, names: string[], schema: TableSchema | undefined, parentAlias: string, ancestors: string[]): void => {
-        const rows = row[MOCK_ROW_NAV_CACHE];
-
-        if (rows === undefined) {
-          return;
-        }
+      const walk = (slots: MockRowSlots | undefined, names: string[], schema: TableSchema | undefined, parentAlias: string, ancestors: string[]): void => {
+        const rows = slots?.navigations;
 
         for (const relationName in rows) {
-          const next = rows[relationName];
+          const next = rows![relationName];
           const relation: any = schema?.relations?.[relationName];
 
           if (next === null || typeof next !== 'object' || next instanceof CollectionQueryBuilder || !relation || relation.type !== 'one') {
@@ -12920,12 +13322,12 @@ export class CollectionQueryBuilder<TItem = any> {
             });
           }
 
-          rename(next, alias, ancestors);
-          walk(next, path, targetSchema, alias, [...ancestors, alias]);
+          rename(next[MOCK_ROW_SLOTS], alias, ancestors);
+          walk(next[MOCK_ROW_SLOTS], path, targetSchema, alias, [...ancestors, alias]);
         }
       };
 
-      walk(hop.item as MockRowSlots, [], hop.tableSchema ?? this.schemaRegistry?.get(hop.table), aliases[hopIndex], []);
+      walk(itemSlots, [], hop.tableSchema ?? this.schemaRegistry?.get(hop.table), aliases[hopIndex], []);
     }
 
     return {

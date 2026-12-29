@@ -1,3 +1,6 @@
+import { StatementCache } from './statement-cache';
+import { NO_NESTED_PATHS, once, SharedSelection } from './statement-shape';
+import type { StatementShape } from './statement-shape';
 import type { DatabaseClient } from '../database/database-client.interface';
 import type { DbColumn, ExtractDbColumnKeys, UnwrapDbColumns } from '../entity/db-column';
 import type { DbEntityTable, QueryExecutor } from '../entity/db-context';
@@ -21,7 +24,7 @@ import {
   WhereConditionBase,
 } from './conditions';
 import { buildSelectParts, isSingleValueSelection, SCALAR_SELECTION_COLUMN, transformRows } from './cte-root-query';
-import { holdsSqlValue, nextChainId } from './query-builder';
+import { holdsSqlValue, nextChainId, writeValueShape } from './query-builder';
 import { forEachOrderByKey } from './query-utils';
 import type { SqlOperand } from './sql-functions';
 import { scalarSubqueryRead, selectorProjectingConditions } from './sql-functions';
@@ -99,6 +102,15 @@ export class SetReturningFunction<TRow extends Record<string, unknown> = Record<
     this.columns = columns;
     this.columnTypes = columnTypes;
     this.columnMappers = columnMappers;
+  }
+
+  /** @internal */
+  override writeShape(shape: StatementShape): void {
+    super.writeShape(shape);
+    shape.atom(this.functionName);
+    shape.names(this.columns);
+    shape.names(this.columnTypes);
+    shape.atom(this.setReadType);
   }
 
   /**
@@ -326,6 +338,12 @@ class RowsSetFunction<TRow extends Record<string, unknown>> extends SetReturning
     private readonly arrayColumns: ReadonlySet<string>
   ) {
     super('unnest', parts, values, columns, columnTypes, DRIVER_VALUE_MAPPER, undefined, columnMappers);
+  }
+
+  /** @internal */
+  override writeShape(shape: StatementShape): void {
+    super.writeShape(shape);
+    shape.names([...this.arrayColumns]);
   }
 
   override renderSource(alias: string, context: SqlBuildContext): string {
@@ -708,12 +726,16 @@ export class SetQueryBuilder<TRow extends Record<string, unknown>, TSelection = 
   asSubquery<TMode extends 'scalar' | 'array' | 'table' = 'table'>(
     mode: TMode = 'table' as TMode
   ): Subquery<TMode extends 'scalar' ? SingleValue<TSelection> : TMode extends 'array' ? SingleValue<TSelection>[] : TSelection, TMode> {
-    const sqlBuilder = (outerContext: SqlBuildContext): string => this.buildSelect(outerContext, true);
-    const selectionMetadata = mode === 'table' ? this.evaluateSelection() : undefined;
+    const selection = new SharedSelection(() => this.evaluateSelection());
+    const sqlBuilder = (outerContext: SqlBuildContext): string => this.buildSelect(outerContext, true, selection.take());
+    const selectionMetadata = mode === 'table' ? once(() => this.evaluateSelection()) : undefined;
     // A scalar subquery of one column reads like that column (see scalarSubqueryRead)
-    const scalarRead = mode === 'scalar' && this.state.selector ? scalarSubqueryRead(this.state.selector(this.state.row)) : undefined;
+    const scalarRead = mode === 'scalar' && this.state.selector ? once(() => scalarSubqueryRead(this.state.selector!(this.state.row))) : undefined;
 
-    return new Subquery(sqlBuilder, mode, selectionMetadata, this.outerFieldRefs(), scalarRead) as any;
+    const subquery = new Subquery(sqlBuilder, mode, selectionMetadata, once(() => this.outerFieldRefs()), scalarRead) as any;
+    subquery._shapeWriter = (shape: StatementShape): void => this._writeShape(shape, () => selection.read(), true);
+
+    return subquery;
   }
 
   /**
@@ -727,7 +749,7 @@ export class SetQueryBuilder<TRow extends Record<string, unknown>, TSelection = 
       params: queryContext.allParams as any[],
       hoistedCteNames: queryContext.hoistedCteNames,
     };
-    const sql = this.buildSelect(context, true);
+    const sql = this.buildSelect(context, true, this.evaluateSelection());
     queryContext.paramCounter = context.paramCounter;
 
     return { sql, selection: this.evaluateSelection() };
@@ -746,10 +768,11 @@ export class SetQueryBuilder<TRow extends Record<string, unknown>, TSelection = 
       throw new Error('fromSet(): a context-free set query cannot run on its own — run it through db.selectFromSet(...) or <table>.selectFromSet(...), or embed it with .asSubquery()');
     }
 
-    const { sql, params } = this.buildStatement();
+    const selection = this.evaluateSelection();
+    const { sql, params } = this.buildStatement(selection);
     const result = executor ? await executor.query(sql, params) : await client.query(sql, params);
 
-    return this.readRows(result.rows);
+    return this.readRows(result.rows, false, selection);
   }
 
   /** The first row, or `null`. */
@@ -764,7 +787,18 @@ export class SetQueryBuilder<TRow extends Record<string, unknown>, TSelection = 
   }
 
   /** @internal The statement as it runs on its own. */
-  buildStatement(): { sql: string; params: any[] } {
+  buildStatement(selection: Record<string, any> = this.evaluateSelection()): { sql: string; params: any[] } {
+    if (!StatementCache.isEnabled()) {
+      return this.renderStatement(selection);
+    }
+
+    return StatementCache.statement(SetQueryBuilder, shape => {
+      shape.atom(this.state.client?.supportsBinaryArrayResults());
+      this._writeShape(shape, () => selection, false);
+    }, () => ({ ...this.renderStatement(selection), nestedPaths: NO_NESTED_PATHS }));
+  }
+
+  private renderStatement(selection: Record<string, any>): { sql: string; params: any[] } {
     const context: SqlBuildContext = {
       paramCounter: 1,
       params: [],
@@ -772,14 +806,58 @@ export class SetQueryBuilder<TRow extends Record<string, unknown>, TSelection = 
       // without native array results (buildSelectParts marks each value's root), as a CTE-rooted statement does
       jsonArrayProjection: this.state.client ? !this.state.client.supportsBinaryArrayResults() : undefined,
     };
-    const sql = this.buildSelect(context, false);
+    const sql = this.buildSelect(context, false, selection);
     return { sql, params: context.params };
   }
 
+  /** Writes down what this query renders, see StatementShape. @internal */
+  _writeShape(shape: StatementShape, selection: () => any, typedConstants: boolean): void {
+    const { set, alias, whereConds, orderKeys, limitCount, offsetCount } = this.state;
+    const outerTypedConstants = shape.typedConstants;
+    shape.typedConstants = typedConstants;
+    shape.atom(SetQueryBuilder);
+    shape.atom(alias);
+    shape.node(set);
+    shape.atom(whereConds.length);
+
+    for (const condition of whereConds) {
+      shape.node(condition);
+    }
+
+    shape.atom(orderKeys.length);
+
+    for (const { key, direction } of orderKeys) {
+      shape.atom(direction);
+      shape.operand(key);
+    }
+
+    shape.atom(limitCount);
+    shape.atom(offsetCount);
+    writeValueShape(shape, selection());
+    shape.typedConstants = outerTypedConstants;
+  }
+
+  /** The selection a union builds this leg with. @internal */
+  _evaluateUnionLeg(): any {
+    return this.evaluateSelection();
+  }
+
+  /** Writes down what this leg of a union renders, see StatementShape. @internal */
+  _writeUnionLeg(shape: StatementShape, selection: () => any): void {
+    this._writeShape(shape, selection, false);
+    shape.reads({
+      _readPlan: () => undefined,
+      _adoptReadPlan: () => {
+        this.unionMetadata = { nestedPaths: NO_NESTED_PATHS, selectionResult: selection() };
+      },
+    });
+  }
+
   /** @internal UnionLegBuilder — this query as a union leg (in parentheses, its ORDER BY / LIMIT kept). */
-  buildUnionSql(context: SqlBuildContext): string {
-    this.unionMetadata = { nestedPaths: new Set(), selectionResult: this.evaluateSelection() };
-    return this.buildSelect(context, false);
+  buildUnionSql(context: SqlBuildContext, selection?: () => any): string {
+    const selectionResult = selection === undefined ? this.evaluateSelection() : selection();
+    this.unionMetadata = { nestedPaths: new Set(), selectionResult };
+    return this.buildSelect(context, false, selectionResult);
   }
 
   /** @internal UnionLegBuilder */
@@ -795,7 +873,7 @@ export class SetQueryBuilder<TRow extends Record<string, unknown>, TSelection = 
   }
 
   /** The refs the query reads from an enclosing query: every ref of its function's argument, WHERE, projection and ORDER BY that is not a column of its row. */
-  private outerFieldRefs(): FieldRef[] {
+  private outerFieldRefs(selection: Record<string, any> = this.evaluateSelection()): FieldRef[] {
     const own = new Set<object>(Object.values(this.state.row));
     const refs: FieldRef[] = [];
     const seen = new Set<object>();
@@ -827,7 +905,7 @@ export class SetQueryBuilder<TRow extends Record<string, unknown>, TSelection = 
 
     visit(this.state.set, 0);
     this.state.whereConds.forEach(condition => visit(condition, 0));
-    visit(this.evaluateSelection(), 0);
+    visit(selection, 0);
     this.state.orderKeys.forEach(({ key }) => visit(key, 0));
 
     return refs;
@@ -845,8 +923,8 @@ export class SetQueryBuilder<TRow extends Record<string, unknown>, TSelection = 
     return this.state.selector !== undefined && isSingleValueSelection(this.state.selector(this.state.row));
   }
 
-  private readRows(rows: any[], literalsFromRows = false): any[] {
-    const read = transformRows(rows, this.evaluateSelection(), literalsFromRows);
+  private readRows(rows: any[], literalsFromRows = false, selection: Record<string, any> = this.evaluateSelection()): any[] {
+    const read = transformRows(rows, selection, literalsFromRows);
     return this.selectsSingleValue() ? read.map(row => row[SCALAR_SELECTION_COLUMN]) : read;
   }
 
@@ -855,11 +933,11 @@ export class SetQueryBuilder<TRow extends Record<string, unknown>, TSelection = 
    * parameters in textual order. `typedLiterals`: the projection's literals render typed, for an
    * enclosing query reading them as columns.
    */
-  private buildSelect(context: SqlBuildContext, typedLiterals: boolean): string {
+  private buildSelect(context: SqlBuildContext, typedLiterals: boolean, selection: Record<string, any>): string {
     const { set, alias } = this.state;
 
     // Inside the query the alias names ITS row: a correlation to a row under the same alias would read it instead
-    for (const ref of this.outerFieldRefs()) {
+    for (const ref of this.outerFieldRefs(selection)) {
       if ((ref as any).__tableAlias === alias) {
         throw new Error(
           `fromSet(): the alias "${alias}" is both the set's alias and the alias of the column "${alias}"."${ref.__dbColumnName}" `
@@ -868,7 +946,7 @@ export class SetQueryBuilder<TRow extends Record<string, unknown>, TSelection = 
       }
     }
 
-    const selectParts = buildSelectParts(this.evaluateSelection(), context, alias, typedLiterals);
+    const selectParts = buildSelectParts(selection, context, alias, typedLiterals);
     let sql = `SELECT ${selectParts.join(', ')}\nFROM ${set.renderSource(alias, context)}`;
 
     if (this.state.whereConds.length > 0) {

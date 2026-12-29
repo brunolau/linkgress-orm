@@ -1,5 +1,6 @@
 import type { TableSchema } from '../schema/table-builder';
 import { quoteSqlLiteral } from './conditions';
+import { StatementCache } from './statement-cache';
 
 /**
  * Quoted SQL segments (single-quoted literals with '' escaping, double-quoted
@@ -264,6 +265,7 @@ export const setServerVersion = (version: number | undefined): void => {
   }
 
   serverVersion = version;
+  StatementCache.forget();
 };
 
 /**
@@ -411,17 +413,32 @@ export function boundColumnCount(
   rows: ReadonlyArray<Record<string, unknown>>,
   schema?: { columns: Record<string, unknown> }
 ): number {
+  return boundCells(rows, schema).columnCount;
+}
+
+/** @see boundColumnCount — and whether one of the cells holds an `sql` fragment, which binds any number of values. */
+function boundCells(
+  rows: ReadonlyArray<Record<string, unknown>>,
+  schema: { columns: Record<string, unknown> } | undefined
+): { columnCount: number; fragments: boolean } {
   const keys = new Set<string>();
+  let fragments = false;
 
   for (const row of rows) {
     for (const key of Object.keys(row)) {
-      if (schema === undefined || Object.prototype.hasOwnProperty.call(schema.columns, key)) {
+      if (!keys.has(key)) {
+        if (schema !== undefined && !Object.prototype.hasOwnProperty.call(schema.columns, key)) {
+          continue;
+        }
+
         keys.add(key);
       }
+
+      fragments ||= isSqlExpression(row[key]);
     }
   }
 
-  return Math.max(1, keys.size);
+  return { columnCount: Math.max(1, keys.size), fragments };
 }
 
 /** The parameters `row`'s `sql`-fragment cells bind beyond the one a plain cell binds (each column once). */
@@ -499,10 +516,10 @@ export function bulkWriteChunks<TRow extends Record<string, any>>(
   client: { maxParameters?: () => number } | null | undefined,
   configChunkSize?: number
 ): TRow[][] {
-  const columnCount = boundColumnCount(rows, schema);
+  const { columnCount, fragments } = boundCells(rows, schema);
   const maxRows = calculateOptimalChunkSize(columnCount, configChunkSize, clientParameterLimit(client));
 
-  return chunkBulkRows(rows, maxRows, configChunkSize != null ? undefined : { columnCount, parameters: maxRows * columnCount, schema });
+  return chunkBulkRows(rows, maxRows, fragments && configChunkSize == null ? { columnCount, parameters: maxRows * columnCount, schema } : undefined);
 }
 
 /**

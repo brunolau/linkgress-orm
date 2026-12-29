@@ -1,5 +1,8 @@
 import { DatabaseClient } from '../database/database-client.interface';
-import { CollectionQueryBuilder, QueryBuilder, SelectQueryBuilder, ResolveCollectionResults, materializeMockSelection } from './query-builder';
+import { CollectionQueryBuilder, QueryBuilder, SelectQueryBuilder, ResolveCollectionResults, materializeMockSelection, writeCteShape } from './query-builder';
+import { StatementCache } from './statement-cache';
+import { NO_NESTED_PATHS } from './statement-shape';
+import type { StatementShape } from './statement-shape';
 import { Condition, SqlBuildContext, FieldRef, UnwrapSelection, WhereConditionBase } from './conditions';
 import { pgTypeOfValue } from './sql-functions';
 import { renumberPlaceholders } from './query-batch';
@@ -592,6 +595,12 @@ class MutationBarrier extends WhereConditionBase {
     super();
   }
 
+  /** @internal */
+  override writeShape(shape: StatementShape): void {
+    shape.atom(MutationBarrier);
+    writeCteShape(shape, this.cte);
+  }
+
   buildSql(context: SqlBuildContext): string {
     // The statement must declare the CTE — or, compiled as another CTE's body, read it by name (it declares it then)
     if (!isStatementCte(context.hoistedCteNames, this.cte)) {
@@ -894,25 +903,50 @@ export class DbCteBuilder {
       assertStatementLevelCtes((query as any)._getAttachedCtes(), hoistedCteNames);
     }
 
-    const context: SqlBuildContext = {
-      paramCounter: this.paramOffset,
-      params: [],
-    };
+    const paramBase = this.paramOffset;
+    let params: any[] = [];
 
     const queryContext = {
       ctes: new Map(),
       cteCounter: 0,
       useJsonArrayAggregation: this.client ? !this.client.supportsBinaryArrayResults() : undefined,
-      paramCounter: context.paramCounter,
-      allParams: context.params,
+      paramCounter: paramBase,
+      allParams: params,
       // The body's columns are read by other queries: its literals render typed
       typedLiterals: true,
       hoistedCteNames,
     };
 
+    /** The body `build` renders, or the one kept for a query that renders the same. */
+    const bodySql = (table: object, writeQuery: (shape: StatementShape) => void, build: () => { sql: string }): string => {
+      if (!StatementCache.isEnabled()) {
+        return build().sql;
+      }
+
+      const body = StatementCache.statement(table, shape => {
+        shape.atom(DbCteBuilder);
+        shape.atom(paramBase);
+        shape.atom(queryContext.useJsonArrayAggregation);
+        shape.atom(reads.length);
+        // Declared by the statement, which binds their values
+        shape.unbound(() => withCteDependencies(reads).forEach(read => writeCteShape(shape, read)));
+        shape.dataModifying = false;
+        shape.typedConstants = true;
+        writeQuery(shape);
+
+        if (shape.dataModifying) {
+          shape.refuse('a CTE that reads what another one writes');
+        }
+      }, () => ({ sql: build().sql, params, nestedPaths: NO_NESTED_PATHS }));
+
+      params = body.params;
+      queryContext.paramCounter = paramBase + params.length;
+
+      return body.sql;
+    };
+
     let sql: string;
     let selectionResult: Record<string, any>;
-    const paramBase = this.paramOffset;
 
     // Grouped query builders (`.groupBy(...).select(...)`, possibly with a
     // trailing `.leftJoin(...)`) render their body — including SUM/COUNT/MIN/MAX
@@ -922,8 +956,9 @@ export class DbCteBuilder {
     // aggregate query be used as a *plain* CTE (one row per group), distinct
     // from `withAggregation` which folds the whole group into a json_agg array.
     if (typeof (query as any).buildCteQuery === 'function') {
-      const result = (query as any).buildCteQuery(queryContext);
-      sql = result.sql;
+      sql = typeof (query as any)._buildCteBodySql === 'function'
+        ? (query as any)._buildCteBodySql(queryContext, bodySql)
+        : (query as any).buildCteQuery(queryContext).sql;
       selectionResult = typeof (query as any).getSelectionMetadata === 'function'
         ? (query as any).getSelectionMetadata()
         : {};
@@ -931,7 +966,11 @@ export class DbCteBuilder {
       // Standard SelectQueryBuilder — render via mock row + selector.
       const mockRow = (query as any)._createMockRow();
       selectionResult = materializeMockSelection((query as any).selector(mockRow));
-      sql = (query as any).buildQuery(selectionResult, queryContext).sql;
+      sql = bodySql(
+        (query as any).schema,
+        shape => (query as any)._writeShape(shape, () => selectionResult),
+        () => (query as any).buildQuery(selectionResult, queryContext)
+      );
     } else if (isCteBodySource(query)) {
       // A CTE-rooted query, a set query: its body, read the way the query reads it
       const body = query._buildCteBody(queryContext);
@@ -955,7 +994,7 @@ export class DbCteBuilder {
     const cte = new DbCte<TSelection>(
       cteName,
       sql,
-      context.params,
+      params,
       columnDefs,
       selectionResult,
       undefined,

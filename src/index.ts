@@ -59,6 +59,7 @@ export {
 
 // Static feature switches
 export { MockRowCache } from './query/mock-row-cache';
+export { StatementCache } from './query/statement-cache';
 export { NavigationPathCache } from './query/navigation-path-cache';
 export { LateralSqlCache } from './query/lateral-sql-cache';
 
@@ -111,6 +112,7 @@ export type {
 // Prepared statements
 export {
   PreparedQuery,
+  BoundPreparedQuery,
 } from './query/prepared-query';
 
 export {

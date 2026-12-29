@@ -9,6 +9,9 @@
  *                      file and every test has the same outcome in both
  *   --thread           memory mode: host each file's database in a worker thread (LINKGRESS_MEMORY_THREAD)
  *   --driver <name>    the DatabaseClient the suite uses: pg (default), postgres, bun or pglite (LINKGRESS_TEST_DRIVER)
+ *   --statement-cache <off|on|verify>   run with the StatementCache off (default), on, or on and compared: every statement is
+ *                      built as well, and a kept one that is not the same fails the test (LINKGRESS_TEST_STATEMENT_CACHE).
+ *                      The in-memory leg of a parity run compares unless this says otherwise
  *   -t, --test-name-pattern <regex>   only run tests whose full name matches
  *   -j, --jobs <n>     parallel files in memory and PGlite runs (default: half the CPU cores)
  *   --pg-jobs <n>      parallel files against PostgreSQL, each on a database of its own (default 6); only an
@@ -120,6 +123,7 @@ const pgJobsOption = option(['--pg-jobs']);
 const timeout = option(['--timeout']) ?? '30000';
 const jsonOut = option(['--json']);
 const driver = option(['--driver']);
+const statementCache = option(['--statement-cache']);
 const unknown = args.filter((a) => a.startsWith('-'));
 if (unknown.length > 0) {
   console.error(`unknown option(s): ${unknown.join(' ')}`);
@@ -131,6 +135,10 @@ const pgJobs = Math.max(1, pgJobsOption ? parseInt(pgJobsOption, 10) : 6);
 const onPglite = (driver ?? process.env.LINKGRESS_TEST_DRIVER ?? '').toLowerCase() === 'pglite';
 if (onPglite && (memory || parity)) {
   console.error('--driver pglite runs on PGlite: it cannot be combined with --memory or --parity');
+  process.exit(2);
+}
+if (statementCache !== undefined && !['off', 'on', 'verify'].includes(statementCache)) {
+  console.error(`--statement-cache is off, on or verify, not "${statementCache}"`);
   process.exit(2);
 }
 
@@ -155,6 +163,9 @@ const loadDotEnv = (): Record<string, string> => {
 const baseEnv: Record<string, string> = { ...loadDotEnv(), ...(process.env as Record<string, string>) };
 if (driver) {
   baseEnv.LINKGRESS_TEST_DRIVER = driver;
+}
+if (statementCache) {
+  baseEnv.LINKGRESS_TEST_STATEMENT_CACHE = statementCache;
 }
 if (parity) {
   // a parity run needs the server anyway: the SQL parity test must not skip itself
@@ -477,6 +488,9 @@ const runAll = async (mode: Mode, options: RunOptions = {}): Promise<RunResult> 
     env.LINKGRESS_TEST_DB = 'memory';
     if (thread) {
       env.LINKGRESS_MEMORY_THREAD = 'true';
+    }
+    if (parity) {
+      env.LINKGRESS_TEST_STATEMENT_CACHE ??= 'verify';
     }
     const snapshot = path.join(workDir, 'schema.snapshot');
     log('Building the in-memory schema snapshot...');

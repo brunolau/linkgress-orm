@@ -576,8 +576,8 @@ describe('1. every expression builder renders a self-delimited expression', () =
   const NOT_EXPRESSIONS: Array<[string, string]> = [
     ['integer serial bigint bigserial smallint decimal numeric real doublePrecision varchar char text boolean timestamp timestamptz date time uuid json jsonb bytea enumColumn ColumnBuilder pgEnum EnumTypeRegistry pgCollation CollationRegistry', 'column / type DDL'],
     ['QueryBuilder SelectQueryBuilder CollectionQueryBuilder GroupedQueryBuilder GroupedSelectQueryBuilder GroupedJoinedQueryBuilder JoinQueryBuilder UnionQueryBuilder isUnionQueryBuilder CteRootQueryBuilder CteJoinedQueryBuilder SetQueryBuilder', 'query builder: a statement (its asSubquery() is a Subquery)'],
-    ['MockRowCache NavigationPathCache LateralSqlCache LinkgressConfig defaultLogger TimeTracer CollectionStrategyFactory', 'configuration / cache / logging'],
-    ['FutureQuery FutureSingleQuery FutureCountQuery FutureQueryRunner isFutureQuery isFutureSingleQuery isFutureCountQuery QueryBatch MutationBatch PreparedQuery', 'statement execution / batching'],
+    ['MockRowCache StatementCache NavigationPathCache LateralSqlCache LinkgressConfig defaultLogger TimeTracer CollectionStrategyFactory', 'configuration / cache / logging'],
+    ['FutureQuery FutureSingleQuery FutureCountQuery FutureQueryRunner isFutureQuery isFutureSingleQuery isFutureCountQuery QueryBatch MutationBatch PreparedQuery BoundPreparedQuery', 'statement execution / batching'],
     ['isSubquery DbCte DbCteBuilder isCte', 'subquery / CTE plumbing'],
     ['afterMutation', 'a barrier over a data-modifying CTE: it renders only in a statement that declares the CTE (dependent-mutation-ctes.test.ts)'],
     ['DbEntity EntityMetadataStore DbColumn isDbColumn EntityConfigBuilder EntityPropertyBuilder EntityNavigationBuilder HasManyNavigationBuilder HasOneNavigationBuilder DbModelConfig ViewConfigBuilder DbContext DbEntityTable EntityInsertBuilder TypeAliases', 'model / context'],

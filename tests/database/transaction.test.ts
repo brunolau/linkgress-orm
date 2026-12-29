@@ -389,6 +389,68 @@ describe('Transaction Support', () => {
     });
   });
 
+  describe('The tables of a transaction', () => {
+    test('a table without a getter of its own is reached by its name, as on the root context, and runs on the transaction', async () => {
+      await withDatabase(async (db) => {
+        const { posts, orders } = await seedTestData(db);
+        const commentsOf = (context: any) => context.post_comments
+          .where((c: any) => eq(c.comment, 'kept to itself'))
+          .select((c: any) => ({ comment: c.comment }))
+          .toList();
+        const named = (context: object): string[] => {
+          const names: string[] = [];
+
+          for (const name in context) {
+            names.push(name);
+          }
+
+          return names;
+        };
+
+        const error = await expectToReject(db.transaction(async tx => {
+          expect('post_comments' in tx).toBe(true);
+          expect(named(tx)).toContain('post_comments');
+          expect((tx as any).post_comments).toBe((tx as any).post_comments);
+          expect((tx as any).post_comments).not.toBe((db as any).post_comments);
+
+          await tx.postComments.insert({ postId: posts.alicePost1.id, orderId: orders.aliceOrder.id, comment: 'kept to itself' });
+          expect(await commentsOf(tx)).toEqual([{ comment: 'kept to itself' }]);
+
+          throw new Error('roll it back');
+        }), 'roll it back');
+
+        expect(error).toBeDefined();
+        expect(await commentsOf(db)).toEqual([]);
+      });
+    });
+
+    test('each transaction has its own, and what is set on one stays on it', async () => {
+      await withDatabase(async (db) => {
+        await seedTestData(db);
+
+        const comments = (context: any) => context.post_comments.select((c: any) => ({ id: c.id })).toList();
+        const renamed = (name: string) => db.transaction(async tx => {
+          (tx as any).post_comments = name;
+          await tx.users.where(u => eq(u.username, 'alice')).update({ email: `${name}@test.com` });
+          const [{ email }] = await (tx as any).users.where((u: any) => eq(u.username, 'alice')).select((u: any) => ({ email: u.email })).toList();
+
+          return [(tx as any).post_comments, email];
+        });
+
+        expect(await renamed('first')).toEqual(['first', 'first@test.com']);
+        expect(await renamed('second')).toEqual(['second', 'second@test.com']);
+        expect(await comments(db)).toHaveLength(3);
+        expect(await db.transaction(comments)).toHaveLength(3);
+      });
+    });
+
+    test('a transaction inside a transaction is refused', async () => {
+      await withDatabase(async (db) => {
+        await expectToReject(db.transaction(tx => tx.transaction(async () => 1)), 'Nested transactions are not supported');
+      });
+    });
+  });
+
   describe('Nested operations', () => {
     test('should handle queries with navigation properties in transaction', async () => {
       await withDatabase(async (db) => {

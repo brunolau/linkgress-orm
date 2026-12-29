@@ -1,7 +1,11 @@
-import { describe, test, expect } from 'bun:test';
+import { describe, test, expect, spyOn } from 'bun:test';
 import { expectToReject } from '../utils/expect-rejects';
 import { withDatabase, seedTestData } from '../utils/test-database';
-import { eq, gt, lt, gte, lte, ne, and, or, like, param, sql, PreparedQuery, inSubquery } from '../../src';
+import {
+  eq, gt, lt, gte, lte, ne, and, or, like, param, sql, PreparedQuery, inSubquery, cast, eqAny, neAll,
+  FutureQueryRunner, QueryBatch, TransactionEndedError,
+} from '../../src';
+import type { SlowQueryInfo } from '../../src';
 
 describe('Prepared Statements', () => {
   describe('Basic prepared queries', () => {
@@ -700,6 +704,206 @@ describe('Prepared Statements', () => {
         const result = await prepared.execute({ minAge: 20 });
         expect(result).toHaveLength(1);
         expect(result[0].username).toBe('bob');
+      });
+    });
+  });
+
+  describe('A statement of a prepared query is one of its context', () => {
+    test('is logged, timed and reported when slow, with the caller of execute()', async () => {
+      await withDatabase(async (db) => {
+        const { users } = await seedTestData(db);
+        const logged: Array<[string | undefined, string]> = [];
+        const slow: SlowQueryInfo[] = [];
+
+        const prepared = db.users
+          .withQueryOptions({
+            logQueries: true,
+            logParameters: true,
+            logger: (message, section) => logged.push([section, message]),
+            onQueryTakingTooLong: info => slow.push(info),
+            longRunningQueryThreshold: 0,
+          })
+          .where(u => eq(u.id, sql.placeholder('userId')))
+          .select(u => ({ username: u.username }))
+          .prepare('logged');
+
+        expect(await prepared.execute({ userId: users.bob.id })).toEqual([{ username: 'bob' }]);
+        expect(logged).toContainEqual(['sql', prepared.getSql()]);
+        expect(logged).toContainEqual(['params', `[Parameters] [${users.bob.id}]`]);
+        expect(slow).toHaveLength(1);
+        expect(slow[0].stack.split('\n')[0]).toContain('prepared-statements.test');
+      });
+    });
+
+    test('runs with the timeout, the expected time and the named statement its query asked for', async () => {
+      await withDatabase(async (db) => {
+        await seedTestData(db);
+        const sent = spyOn((db as any).client, 'query');
+
+        try {
+          const byAge = db.users
+            .withPreparedStatements(true)
+            .where(u => gt(u.age, sql.placeholder('age')))
+            .select(u => ({ username: u.username }))
+            .withTimeout(5000)
+            .prepare('byAge');
+
+          expect(await byAge.execute({ age: 40 })).toEqual([{ username: 'charlie' }]);
+          expect(sent.mock.lastCall).toEqual([byAge.getSql(), [40], expect.objectContaining({ timeoutMs: 5000, prepare: true })]);
+        } finally {
+          sent.mockRestore();
+        }
+      });
+    });
+  });
+
+  describe('On another context', () => {
+    test('runs inside the transaction whose context it is given', async () => {
+      await withDatabase(async (db) => {
+        const { users } = await seedTestData(db);
+        const byId = db.users
+          .where(u => eq(u.id, sql.placeholder('userId')))
+          .select(u => ({ age: u.age, titles: u.posts!.select(p => ({ title: p.title })).toList('titles') }))
+          .prepare('byId');
+        let ended: typeof db | undefined;
+
+        await expectToReject(db.transaction(async (tx) => {
+          ended = tx as typeof db;
+          await tx.users.where(u => eq(u.id, users.alice.id)).update({ age: 99 });
+
+          const [inside] = await byId.execute({ userId: users.alice.id }, tx);
+          expect(inside.age).toBe(99);
+          expect(inside.titles).toHaveLength(2);
+
+          throw new Error('roll back');
+        }), 'roll back');
+
+        expect((await byId.execute({ userId: users.alice.id }))[0].age).toBe(25);
+        expect(await expectToReject(byId.execute({ userId: users.alice.id }, ended))).toBeInstanceOf(TransactionEndedError);
+      });
+    });
+
+    test('keeps what its query set, with the options of the context', async () => {
+      await withDatabase(async (db) => {
+        const { users } = await seedTestData(db);
+        const byId = db.users
+          .where(u => eq(u.id, sql.placeholder('userId')))
+          .select(u => ({ id: u.id }))
+          .withTimeout(4000)
+          .prepare('byId');
+
+        await db.transaction(async (tx) => {
+          const sent = spyOn((tx as any).client, 'query');
+
+          try {
+            expect(await byId.execute({ userId: users.bob.id }, tx)).toEqual([{ id: users.bob.id }]);
+            expect(sent.mock.lastCall).toEqual([byId.getSql(), [users.bob.id], expect.objectContaining({ timeoutMs: 4000 })]);
+          } finally {
+            sent.mockRestore();
+          }
+        });
+      });
+    });
+
+    test('refuses what is no context', async () => {
+      await withDatabase(async (db) => {
+        const all = db.users.select(u => ({ id: u.id })).prepare('all');
+
+        await expectToReject(all.execute({}, db.users as any), 'expected a context to run on');
+      });
+    });
+  });
+
+  describe('In a batch', () => {
+    test('is a leg like any other, with values of its own', async () => {
+      await withDatabase(async (db) => {
+        const { users } = await seedTestData(db);
+        const query = (userId: any) => db.users
+          .where(u => eq(u.id, userId))
+          .select(u => ({
+            id: u.id,
+            at: u.createdAt,
+            name: { first: u.username, active: u.isActive },
+            posts: u.posts!.orderBy(p => p.id).select(p => ({ title: p.title, at: p.publishedAt, when: p.publishTime })).toList('posts'),
+          }));
+        const prepared = query(sql.placeholder('userId')).prepare('user');
+
+        // Twice: the text of the whole batch may be kept from the first
+        for (const [first, second] of [[users.alice.id, users.bob.id], [users.bob.id, users.charlie.id]]) {
+          const batch = new QueryBatch();
+          const one = batch.addList(prepared.bind({ userId: first }), 'one');
+          const count = batch.addCount(db.posts.where(p => gt(p.views, 0)), 'count');
+          const other = batch.addFirstOrDefault(prepared.bind({ userId: second }), 'other');
+          const none = batch.addFirstOrDefault(prepared.bind({ userId: -1 }), 'none');
+          await batch.executeBatch();
+
+          expect(batch.getList(one)).toEqual(await query(first).toList());
+          expect(batch.getItem(other)).toEqual(await query(second).firstOrDefault());
+          expect(batch.getItem(none)).toBeNull();
+          expect(batch.getCount(count)).toBe(await db.posts.where(p => gt(p.views, 0)).count());
+        }
+      });
+    });
+
+    test('runs with the futures of a transaction', async () => {
+      await withDatabase(async (db) => {
+        const { users } = await seedTestData(db);
+        const byAge = db.users.where(u => gt(u.age, sql.placeholder('age'))).select(u => ({ id: u.id })).prepare('byAge');
+
+        await db.transaction(async (tx) => {
+          await tx.users.where(u => eq(u.id, users.alice.id)).update({ age: 80 });
+          const [older, first] = await FutureQueryRunner.runAsync([
+            byAge.bind({ age: 70 }, tx).future(),
+            byAge.bind({ age: 100 }, tx).futureFirstOrDefault(),
+          ] as const);
+
+          expect(older).toEqual([{ id: users.alice.id }]);
+          expect(first).toBeNull();
+
+          const batch = new QueryBatch();
+          batch.addList(byAge.bind({ age: 70 }), 'outside');
+          batch.addCount(tx.users.where(u => gt(u.age, 0)), 'inside');
+          await expectToReject(batch.executeBatch(), 'different database client or transaction');
+        });
+      });
+    });
+
+    test('a missing value is found when it is bound', async () => {
+      await withDatabase(async (db) => {
+        const byAge = db.users.where(u => gt(u.age, sql.placeholder('age'))).prepare('byAge');
+
+        expect(() => byAge.bind({})).toThrow('Missing parameter: age');
+      });
+    });
+  });
+
+  describe('Lists', () => {
+    test('a JS array is the list of eqAny() / neAll(), of any length', async () => {
+      await withDatabase(async (db) => {
+        const { users } = await seedTestData(db);
+        const some = db.users.where(u => eqAny(u.id, sql.placeholder('ids'))).select(u => ({ id: u.id })).orderBy(u => u.id).prepare('some');
+        const rest = db.users.where(u => neAll(u.username, sql.placeholder('names'))).select(u => ({ name: u.username })).prepare('rest');
+
+        expect(some.getSql()).toContain('("users"."id" = ANY($1::integer[]))');
+        expect(await some.execute({ ids: [users.alice.id, users.charlie.id, -5] })).toEqual([{ id: users.alice.id }, { id: users.charlie.id }]);
+        expect(await some.execute({ ids: [] })).toEqual([]);
+        expect(await some.execute({ ids: `{${users.bob.id}}` })).toEqual([{ id: users.bob.id }]);
+        expect(await rest.execute({ names: ['alice', 'bob', 'a "quoted", one'] })).toEqual([{ name: 'charlie' }]);
+      });
+    });
+
+    test('and what cast() to an array type binds, NULL included', async () => {
+      await withDatabase(async (db) => {
+        const { users } = await seedTestData(db);
+        const known = cast<number[] | null>(sql.placeholder('ids'), 'integer[]');
+        const query = db.users
+          .where(u => or(sql<boolean>`${known} IS NULL`, sql<boolean>`${u.id} = ANY(${known})`))
+          .select(u => ({ id: u.id }))
+          .prepare('allOrSome');
+
+        expect(query.getPlaceholderNames()).toEqual(['ids']);
+        expect(await query.execute({ ids: [users.bob.id] })).toEqual([{ id: users.bob.id }]);
+        expect(await query.execute({ ids: null })).toHaveLength(3);
       });
     });
   });
