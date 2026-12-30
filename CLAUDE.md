@@ -13,6 +13,7 @@ src/
   migration/         # Schema manager (ensureCreated/migrate), migration runner, journal, loader, scaffold
 tests/               # bun:test suite (runner: tests/run.ts, preload: tests/setup.ts)
   queries/           # Query-specific integration tests
+  package/           # What the npm package hands out: exports, Bun AOT
   utils/             # Test helpers (test-database.ts, shared fixtures)
 debug/schema/        # Test entity definitions (AppDatabase, model classes) — the example model of every docs page
 docs/                # AI-first documentation; ships in the npm package (package.json "files")
@@ -49,6 +50,16 @@ an option):
   array per column (`LogicalCondition.renderKeyMembership`: `(a, b) IN (SELECT … FROM unnest(…))`,
   one column `= ANY(…)`); anything else in an arm, or a `context.substitute`, renders as written
 - **Opt-in query-build caches** — `MockRowCache.setEnabled(true)` also gates `NavigationPathCache`
+  and `LateralSqlCache`; `StatementCache.setEnabled(true)` (1.0.50) keeps the SQL of whole statements, see
+  Kept Statements
+
+## npm Package and Bun AOT
+
+- The package ships `dist/` AND `src/` (1.0.50). `exports` offers `src/*.ts` under the condition `aot`, which only Bun's ahead-of-time compiler (`bun compile`, `--aot`; Bun 1.5) sets, and `dist/` to everyone else. `aot` stays FIRST in each entry. A new folder with an `index.ts` needs its own `./dist/<folder>` entry (a pattern cannot map a folder to its index)
+- Bun reads a package's compiler options from `compilerOptions` in `package.json`, NEVER from a tsconfig. `useDefineForClassFields: false` mirrors what `tsc` does for the ES2020 target; without it the compiled program has other class-field semantics than `dist/` (declared-only fields become own keys, a re-declared field hides the base class's value). Change the two together
+- An executable loads no code from disk, and linkgress reads property names from the SOURCE TEXT of selectors (`extractPropertyName` in `entity-builder.ts`, `extractPropertyNames` in `db-context.ts`). So in `src/`: no new `require()` of a path made at run time (the migration loader is the one exception, documented for users), and builds that strip function source are not supported
+- No literal `delete require.cache[…]`, import with a query string or `Bun.plugin()` in `src/`: one of them makes `bun test --aot` build the whole run for modules that load twice, and Bun 1.5.0 then resolves a test file's own imports without `aot` (test on `dist/`, program on `src/`: two copies, and `instanceof` fails between them). The migration loader reaches `require.cache` by a name put together at run time for that reason
+- Pinned by `tests/package/bun-aot.test.ts`: the map, the options, and (Bun >= 1.5) a program and a test run compiled against a copy of the package WITHOUT `dist/`. Users read `docs/installation.md#compile-ahead-of-time-with-bun-bun-compile`
 
 ## Conventions
 
@@ -77,7 +88,7 @@ an option):
 - **Never use `expect(...).rejects` / `.resolves` matchers in this suite** — Bun only awaits real promises there; driver queries and some builders are lazy thenables that never start, so the test hangs or misreports. Use `expectToReject()` from `tests/utils/expect-rejects.ts` (same matching semantics), or plain `await` for "should not throw".
 - Under Bun, `require('postgres')` returns the package's ES module namespace — unwrap `.default` (or `import postgres from 'postgres'`).
 - **BunClient is suite-green in BOTH modes**: Bun.SQL (≤ 1.3.14) cannot decode native ARRAY result columns in binary/prepared mode — arrays either PANIC the runtime ("incorrect alignment", data-dependent on preceding column byte lengths) or decode as numeric-keyed objects. Default (prepared) mode: `supportsBinaryArrayResults()` = false → strategies emit `json_agg` instead of `array_agg`; raw SQL selecting native arrays can still crash (repro: `debug/bun-sql-binary-array-repro.ts`). **`prepare: false` (text-results) mode**: arrays decode correctly, the panic surface disappears entirely, capability auto-reports true (array_agg kept), and the client pre-stringifies object params (Bun's text mode would send "[object Object]"). ~0.05–0.08 ms/query re-parse cost; run the suite in this mode with `LINKGRESS_TEST_BUN_PREPARE=false`. BunClient result sets are passed through without copying — never re-introduce `Array.from` on them.
-- Bun.SQL serializes JS-array params as JSON: fine for `jsonb` targets, but binding a JS array to a native `int[]` parameter fails with a protocol error (08P01). A native array column (`.array()`) and `cast(values, 'int[]')` therefore bind a PostgreSQL array LITERAL on every driver (`toPgArrayLiteral`); a raw JS array handed to raw SQL for an array parameter still fails on Bun.
+- Up to Bun 1.4.3 Bun.SQL serializes JS-array params as JSON: fine for `jsonb` targets, but binding a JS array to a native `int[]` parameter fails with a protocol error (08P01). Bun 1.4.4 reworked the client: its default mode binds one, and reads arrays of several dimensions or with NULLs; with `prepare: false` BunClient sends the array as JSON text, which still fails (22P02). A native array column (`.array()`) and `cast(values, 'int[]')` therefore bind a PostgreSQL array LITERAL on every driver (`toPgArrayLiteral`); a raw JS array handed to raw SQL for an array parameter still fails on Bun before 1.4.4 and in text mode.
 - Bun's binary numeric decoder reads a scaled zero as `"0"`: `BunClient.losesNumericZeroScale()` is `true` in that mode and the query builders restore the scale of columns declared with one (`numericZeroScaleMapper`) — entity rows, projections, one-value selections, every RETURNING.
 - Multi-statement `.simple()` result shapes differ by driver (postgres.js collapses row-less statements and mislabels commands; Bun emits one entry per statement; both return the bare result set for a single statement) — `querySimple`/`querySimpleMulti` normalize via `normalizeSimpleResultSets` + last-row-bearing-set selection. Keep mocks faithful to REAL shapes (result sets are true arrays with `command`/`count`).
 
@@ -121,6 +132,30 @@ A `FieldRef` object looks like:
   __mapper: ...,                     // optional column type mapper
 }
 ```
+
+The rows a callback over a table, a grouped query or an own-columns row gets are read ON DEMAND
+(`src/query/row-on-demand.ts`): a Proxy that makes a member when it is read. The first look at it as an object
+(`{ ...row }`, `Object.keys(row)`, an assignment) puts every member on the row and gives up the traps. A callback that
+returns the row nobody looked at selects the whole table row; one that changed it selects what it returns
+(`SelectQueryBuilder.selectFromRow()`, pinned by `tests/queries/rows-on-demand.test.ts`).
+
+### Kept Statements (`StatementCache`, 1.0.50)
+`src/query/statement-cache.ts`, `src/query/statement-shape.ts`. A query writes its SHAPE (`writeShape()` next to its
+`buildSql()`): all its SQL depends on as atoms, compared with `===`, and the values it binds apart from them. A query
+whose shape came before gets the SQL kept then, with its own values. When you touch a query node:
+
+- **What `buildSql()` reads, `writeShape()` writes**, in the same change. A field left out hands one query the SQL of
+  another. `tests/queries/statement-cache.test.ts` lists every field that is not in a shape, with the reason
+  (`NOT_IN_A_SHAPE`): a new field fails it until it is written or listed. A class without `writeShape()` is built every
+  time (`refuse`): slower, never wrong
+- **A value goes in with `shape.bound()`, in the form the driver gets** (after the column's `toDriver`). Its `$n` is found
+  by the value, so the order does not matter
+- **How a value is READ belongs to the query that runs**, at the root. A collection's items are read by what the build
+  left on its builder: `_readPlan()` / `_adoptReadPlan()`, and `shape.mapper()` for the readers inside
+- **A setting that changes SQL calls `StatementCache.forget()`** in its setter
+- **Shape and SQL share ONE evaluation of a selector** (`once()`, `SharedSelection`): a callback may read the clock
+- Check it with `bun tests/run.ts --memory --statement-cache verify` (the in-memory half of `--parity` does it) and a
+  longer random search (`tests/README.md`, "Random queries"); add the new node to `tests/utils/random-query.ts`
 
 ### Navigation Resolution
 `ReferenceQueryBuilder.createMockTargetRow()` creates nested mock objects for navigation properties (e.g., `ot.task!.level!.createdBy!.email`). Each level creates a new `ReferenceQueryBuilder` with:

@@ -3559,9 +3559,9 @@ FROM "users"
 Native array columns: `arrayOverlaps(col, list)` (`&&`), `arrayContainsAll(col, list)` (`@>`) and
 `arrayContainedBy(col, list)` (`<@`) bind the JS list as ONE typed array literal, which works on every driver;
 `arrayContains(col, v)` renders `(v = ANY(col))` and `arrayLength(col)` renders `cardinality(col)` (`0` for an
-empty array). A raw `` sql`${p.tags} && ${tags}` `` with a bare JS array fails on Bun, and `array_length(x, 1)`
-is NULL for an empty array. The example model has no array column; with a
-`posts.tags` column declared `text('tags').array()`:
+empty array). A raw `` sql`${p.tags} && ${tags}` `` with a bare JS array fails on Bun before 1.4.4, and on every
+Bun with `prepare: false`; `array_length(x, 1)` is NULL for an empty array. The example model has no array
+column; with a `posts.tags` column declared `text('tags').array()`:
 
 ```ts
 import { arrayLength, arrayOverlaps } from 'linkgress-orm';
@@ -3637,8 +3637,8 @@ UPDATE users SET age = age + $1 WHERE id = $2
 ```
 
 Bind a list with an explicit cast — `${cast(ids, 'int[]')}` renders `CAST($1 AS int[])` with the array
-literal `'{1,3}'`, which every driver binds (a bare JS array fails on Bun). Bind a JSON document with
-`castAsJsonb(doc)`:
+literal `'{1,3}'`, which every driver binds (a bare JS array fails on Bun before 1.4.4, and on every Bun with
+`prepare: false`). Bind a JSON document with `castAsJsonb(doc)`:
 
 ```ts
 import { cast } from 'linkgress-orm';
@@ -3832,8 +3832,8 @@ run the `ANALYZE` form inside a transaction you roll back.
 
 To see every statement while it runs, construct the context with
 `{ logQueries: true, logParameters: true, logger: (message, section) => … }` (sections `'sql'`, `'params'`,
-`'timing'`, …). Logging misses `db.query()`, `PreparedQuery.execute()` and `FutureQueryRunner`'s
-multi-statement path, which bypass the executor. A `QueryBatch`, the `temptable` strategy and a `withTimeout()`
+`'timing'`, …). Logging misses `db.query()` and `FutureQueryRunner`'s multi-statement path, which bypass
+the executor. A `QueryBatch`, the `temptable` strategy and a `withTimeout()`
 wrap send other statements than one query's `getSql()`. Options: [Configuration](./configuration.md).
 
 ## Tune execution per query
@@ -3887,7 +3887,7 @@ cannot share a `QueryBatch` with plain legs. Defaults and trade-offs: [Configura
 | Join one grouped subquery for several aggregates of one child table over many parents | one GROUP BY pass | one correlated subquery per aggregate, each reading the children again |
 | Keep statement text stable under `preparedStatements` | each distinct text is one cached plan per pooled connection; `limit()` / `offset()` are inlined literals; `eq(c, null)` and `eq(c, v)` are different texts | per-call shapes; use `inArrayPadBuckets` for list lengths |
 | Back text search with an index | prefix: btree under the C collation or `text_pattern_ops` (`ixNormalized`); `%contains%`: pg_trgm GIN | an unindexed `ILIKE '%x%'` on a large table |
-| Cache query building on hot paths: `MockRowCache.setEnabled(true)` | memoises mock rows, navigation paths and lateral SQL per shape; SQL and results unchanged | rebuilding the same shapes cold |
+| Cache query building on hot paths: `StatementCache.setEnabled(true)` (since 1.0.50) and `MockRowCache.setEnabled(true)` | the SQL of a query that comes again with other values is kept; mock rows, navigation paths and lateral SQL are memoised per shape; SQL and results unchanged | rebuilding the same shapes cold |
 
 <a id="type-safety"></a>
 
@@ -4047,12 +4047,13 @@ WHERE "orders"."user_id" = $3
 ## Build a query once, run it with new values: `prepare()`
 
 `.prepare(name)` with `sql.placeholder(name)` values builds the SQL once in your process; each
-`execute(params)` sends it with the placeholder values (every other value keeps the value it had at
-`prepare()` time). It bypasses the context's executor: no logging, slow-query callback or timeout, and it is
-always sent UNNAMED, even on a `preparedStatements: true` context — server-side named statements come from that
-option and `withPreparedStatements()` on ordinary builders. Placeholders in collections and subqueries, the
-`PreparedQuery` utilities and the trade-offs:
+`execute(params)` sends it with the placeholder values. Every other value keeps the one it had at `prepare()`
+time, and so does whatever a callback read then (the time, a flag). The statement is logged, timed and named like the
+builder's own (since 1.0.50). `execute(params, tx)` runs it inside a transaction, `bind(params)` makes it a leg of a
+`QueryBatch`. Placeholders in collections, lists and subqueries, the `PreparedQuery` utilities and the trade-offs:
 [Build a query once and execute it many times](./batching-and-prepared-queries.md#build-a-query-once-and-execute-it-many-times-prepare).
+To have every query of a server build its SQL once, without a change to any of them:
+[`StatementCache`](./configuration.md#build-the-sql-of-a-query-once-statementcache).
 
 ```ts
 const userById = db.users

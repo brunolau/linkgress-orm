@@ -615,7 +615,7 @@ WHERE "product_prices"."price" > $1
 
 `.array()` turns a builder into a native PostgreSQL array column. A JS array written to it (insert, update, upsert,
 merge, bulk operations, conditions) binds as one PostgreSQL array literal, the one form every driver accepts (Bun's SQL
-client cannot bind a JS array to an array parameter). Elements are escaped as the literal needs: strings quoted, `null`
+client binds a JS array to an array parameter only from Bun 1.4.4, and never with `prepare: false`). Elements are escaped as the literal needs: strings quoted, `null`
 as NULL, a `Date` as its ISO instant, bytes in the bytea hex form, a plain object as its JSON text (for `jsonb[]`),
 nested arrays as a multidimensional literal. A mapper of the column's own (`hasCustomMapper()`, `mapWith()`) replaces
 this and binds the whole array itself. `.hasTypescriptType<T>()` retypes the builder only (here `Permission[]`):

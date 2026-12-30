@@ -39,6 +39,25 @@ describe('Slow-query detection (onQueryTakingTooLong / expectedExecutionTime)', 
     });
   });
 
+  it('slowQueryStackTraceLimit: the stack names the caller, and has no more frames than that', async () => {
+    await withDatabase(async (db) => {
+      const calls: SlowQueryInfo[] = [];
+      const usersAt = async (depth: number): Promise<unknown> => (depth > 0 ? usersAt(depth - 1) : db.users
+        .withQueryOptions({ onQueryTakingTooLong: (info) => calls.push(info), longRunningQueryThreshold: 0, slowQueryStackTraceLimit: 12 })
+        .select(u => ({ id: u.id }))
+        .toList());
+      const limit = Error.stackTraceLimit;
+      await usersAt(30);
+
+      expect(calls).toHaveLength(1);
+      const frames = calls[0].stack.split('\n');
+      expect(frames[0]).toContain('slow-query-logging.test');
+      expect(frames.length).toBeLessThanOrEqual(12);
+      // the limit of the process is what it was
+      expect(Error.stackTraceLimit).toBe(limit);
+    });
+  });
+
   it('does NOT fire when the query is within the threshold', async () => {
     await withDatabase(async (db) => {
       const calls: SlowQueryInfo[] = [];

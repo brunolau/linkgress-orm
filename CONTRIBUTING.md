@@ -103,7 +103,7 @@ Enhancement suggestions are welcome! Please create an issue with:
 
 ```
 linkgress-orm/
-├── src/                  # Source code
+├── src/                  # Source code (ships in the npm package, for Bun's ahead-of-time compiler)
 │   ├── entity/          # DbContext, entities, configuration
 │   ├── query/           # Query builders and executors
 │   ├── schema/          # Table schema builders, navigation metadata
@@ -177,7 +177,7 @@ npm run test:pglite
 
 ## Documentation
 
-The docs are AI-first: their first reader is an AI coding agent choosing a call, and `docs/` ships in the npm package with `llms.txt`. Write each page to the same template: a "For agents" block under the title (the question it answers, when to use it, key APIs, round trips), sections named after tasks, the SQL each example sends as captured from a real run (never hand-written), then Pitfalls (Don't → Do) and See also. When you add or rename a page, update `llms.txt`, `docs/README.md` and `docs/api-index.md`; a new data-access API also gets a row in `docs/choosing-the-right-query.md`. A change to the example model (`debug/schema/appDatabase.ts`, `debug/model/`) or to `seedTestData()` updates `docs/example-model.md`. Only `docs/`, `llms.txt` and `README.md` ship in the package: link files outside them (`tests/`, `bench/`, `debug/`, `changelog/`, this file) with an absolute GitHub URL, never a relative path.
+The docs are AI-first: their first reader is an AI coding agent choosing a call, and `docs/` ships in the npm package with `llms.txt`. Write each page to the same template: a "For agents" block under the title (the question it answers, when to use it, key APIs, round trips), sections named after tasks, the SQL each example sends as captured from a real run (never hand-written), then Pitfalls (Don't → Do) and See also. When you add or rename a page, update `llms.txt`, `docs/README.md` and `docs/api-index.md`; a new data-access API also gets a row in `docs/choosing-the-right-query.md`. A change to the example model (`debug/schema/appDatabase.ts`, `debug/model/`) or to `seedTestData()` updates `docs/example-model.md`. Besides the code (`dist/`, `src/`), only `docs/`, `llms.txt` and `README.md` ship in the package: link files outside them (`tests/`, `bench/`, `debug/`, `changelog/`, this file) with an absolute GitHub URL, never a relative path.
 
 ## Commit Messages
 

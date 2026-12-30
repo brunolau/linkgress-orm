@@ -1,4 +1,4 @@
-import { ColumnRow, createColumnRow } from '../entity/column-row';
+import { ColumnRow, createColumnRow, handedOutBy } from '../entity/column-row';
 import type { TableSchema } from '../schema/table-builder';
 import {
   and,
@@ -15,6 +15,7 @@ import { quoteTableReference } from './join-utils';
 import { holdsSqlValue, nextChainId } from './query-builder';
 import { pgTypeOfValue } from './sql-functions';
 import type { SqlOperand } from './sql-functions';
+import type { StatementShape } from './statement-shape';
 import { Subquery } from './subquery';
 
 /** A plain SQL identifier: what an explicit alias may be (it is rendered double-quoted). */
@@ -163,6 +164,11 @@ function refsOf(value: unknown): FieldRef[] {
   return [];
 }
 
+/** Whether a ref is a column of the scope's own rows. */
+interface OwnRefs {
+  has(ref: object): boolean;
+}
+
 /**
  * The body of a scope's terminal — `SELECT <selection> FROM … [WHERE …] [ORDER BY …] [LIMIT n]` —
  * as the value of a fragment: the fragment renders it in parentheses (`(SELECT …)`, `EXISTS (SELECT …)`)
@@ -174,7 +180,7 @@ class AliasedScopeBody {
 
   constructor(
     private readonly state: ScopeState,
-    private readonly ownRefs: ReadonlySet<object>,
+    private readonly ownRefs: OwnRefs,
     /** `undefined` for EXISTS: `SELECT 1` */
     private readonly selection: SqlFragment<any> | undefined,
     private readonly selectionRefs: readonly FieldRef[]
@@ -211,6 +217,44 @@ class AliasedScopeBody {
     }
 
     return this.outerRefsCache;
+  }
+
+  /** @internal */
+  writeShape(shape: StatementShape): void {
+    const { sources, predicates, orderKeys, limitCount } = this.state;
+    shape.atom(this.constructor);
+    shape.atom(limitCount);
+    shape.atom(sources.length);
+
+    for (const source of sources) {
+      shape.atom(source.table);
+      shape.atom(source.schemaName);
+      shape.atom(source.alias);
+      shape.atom(source.join?.kind);
+
+      if (source.join) {
+        shape.node(source.join.on);
+      }
+    }
+
+    shape.atom(predicates.length);
+
+    for (const predicate of predicates) {
+      shape.node(predicate);
+    }
+
+    shape.atom(orderKeys.length);
+
+    for (const { key, direction } of orderKeys) {
+      shape.atom(direction);
+      writeScopeKey(shape, key);
+    }
+
+    if (this.selection === undefined) {
+      shape.atom('§exists');
+    } else {
+      shape.node(this.selection);
+    }
   }
 
   buildSql(context: SqlBuildContext): string {
@@ -271,6 +315,13 @@ class AliasedScopeBody {
       context.substitute = previous;
     }
   }
+}
+
+/** What `orderKeySql()` renders. */
+function writeScopeKey(shape: StatementShape, key: unknown): void {
+  const parenthesised = key instanceof WhereConditionBase && !(key instanceof SqlFragment);
+  shape.atom(parenthesised);
+  shape.node(parenthesised ? key : operandFragment(key, 'Aliased scope orderBy()'));
 }
 
 /** One ORDER BY key: a condition parenthesised, anything else as the operand renders. */
@@ -442,17 +493,11 @@ export class AliasedScope<TRows extends readonly unknown[]> {
     return new SqlFragment<boolean>(['(NOT EXISTS ', ')'], [new AliasedScopeBody(this.state, this.ownRefs(), undefined, [])]);
   }
 
-  /** The column refs of the scope's own rows — by identity: a row hands out the same ref on every access. */
-  private ownRefs(): Set<object> {
-    const refs = new Set<object>();
+  /** Tells the column refs of the scope's own rows — by identity: a row hands out the same ref on every access. */
+  private ownRefs(): OwnRefs {
+    const rows = this.state.rows;
 
-    for (const row of this.state.rows) {
-      for (const ref of Object.values(row)) {
-        refs.add(ref as object);
-      }
-    }
-
-    return refs;
+    return { has: ref => rows.some(row => handedOutBy(row, ref)) };
   }
 
   private join<TRow>(

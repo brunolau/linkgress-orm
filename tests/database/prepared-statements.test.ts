@@ -1,6 +1,6 @@
 import { describe, test, expect, beforeAll, afterAll } from 'bun:test';
 import 'dotenv/config';
-import { DbColumn, DbContext, DbEntity, DbEntityTable, DbModelConfig, eq, integer, PostgresClient, QueryTimeoutError, varchar } from '../../src';
+import { DbColumn, DbContext, DbEntity, DbEntityTable, DbModelConfig, eq, integer, PostgresClient, QueryTimeoutError, sql, varchar } from '../../src';
 import type { QueryOptions } from '../../src';
 import { MutationBatch } from '../../src/query/mutation-batch';
 import { QueryBatch } from '../../src/query/query-batch';
@@ -132,6 +132,22 @@ describe('preparedStatements (PostgresClient)', () => {
         await ctx.users.where(u => eq(u.id, 1)).withPreparedStatements(true).toList();
         await ctx.users.where(u => eq(u.id, 2)).toList();
 
+        expect(await namedStatementCount(ctx)).toBe(1);
+      });
+    });
+  });
+
+  test('a query of prepare() is one named statement too, unless its builder opts out', async () => {
+    await withFreshDb({ preparedStatements: true }, async (db) => {
+      const named = db.users.where(u => eq(u.id, sql.placeholder('id'))).select(u => ({ id: u.id })).prepare('named');
+      const unnamed = db.users.withPreparedStatements(false).where(u => eq(u.username, sql.placeholder('name'))).prepare('unnamed');
+
+      await db.transaction(async (ctx) => {
+        await unnamed.execute({ name: 'nobody' }, ctx);
+        expect(await namedStatementCount(ctx)).toBe(0);
+
+        await named.execute({ id: 1 }, ctx);
+        await named.execute({ id: 2 }, ctx);
         expect(await namedStatementCount(ctx)).toBe(1);
       });
     });

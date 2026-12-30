@@ -469,6 +469,67 @@ describe('a batched value is what THIS client delivers standalone, whatever its 
     }
   });
 
+  /**
+   * A batch numbers its queries, and to the client each number is an int4 like any other: a parser of the application's
+   * own makes of it what it likes. The rows of every query then belonged to none, and each came back empty.
+   */
+  const expectQueriesToldApart = async (db: ObservatoryDatabase): Promise<void> => {
+    const batch = new QueryBatch();
+    const rows = batch.addList(db.observations.select(o => ({ id: o.id, exposure: o.exposure })).orderBy(o => o.id), 'rows');
+    const count = batch.addCount(db.observations, 'count');
+    const second = batch.addFirstOrDefault(db.observations.where(o => eq(o.exposure, '12')).select(o => ({ id: o.id })), 'second');
+    await batch.executeBatch();
+
+    expect(batch.getList(rows) as unknown[]).toEqual([
+      { id: { int4: '1' }, exposure: '9007199254740993' },
+      { id: { int4: '2' }, exposure: '12' },
+      { id: { int4: '3' }, exposure: '7' },
+    ]);
+    expect(batch.getCount(count)).toBe(3);
+    expect(batch.getItem(second) as unknown).toEqual({ id: { int4: '2' } });
+  };
+  const wrapInt4 = (value: string) => ({ int4: value });
+
+  test.skipIf(!reachesServer)('node-postgres and postgres.js with a parser of int4 that gives no number: each query gets its own rows', async () => {
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const pgTypes = require('pg').types;
+    const clients = [
+      new PgClient({
+        ...testConnectionConfig(),
+        user: testConnectionConfig().username,
+        max: 1,
+        types: { getTypeParser: (oid: number, format?: string) => (oid === 23 ? wrapInt4 : pgTypes.getTypeParser(oid, format)) },
+      } as any),
+      new PostgresClient(postgres({
+        ...testConnectionConfig(),
+        max: 1,
+        types: { int4: { to: 23, from: [23], serialize: (x: unknown) => String(x), parse: wrapInt4 } },
+      })),
+    ];
+
+    for (const client of clients) {
+      try {
+        await expectQueriesToldApart(new ObservatoryDatabase(client));
+      } finally {
+        await client.end();
+      }
+    }
+  });
+
+  test('PGlite with a parser of int4 that gives no number: the same', async () => {
+    // createSchema() reads the ids of its rows
+    let wraps = false;
+    const client = new PGliteClient({ parsers: { 23: (value: string) => (wraps ? wrapInt4(value) : Number(value)) } });
+
+    try {
+      await createSchema(client);
+      wraps = true;
+      await expectQueriesToldApart(new ObservatoryDatabase(client));
+    } finally {
+      await client.end();
+    }
+  });
+
   test.skipIf(!reachesServer)('Bun\'s SQL client with datesAsStrings: the text it makes of its Dates', async () => {
     const client = await bunClient({ datesAsStrings: true });
 

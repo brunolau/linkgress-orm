@@ -1,7 +1,7 @@
 # Installation
 
-> **For agents:** Which packages does a project need for linkgress-orm, per driver and runtime, and how do I check that the install works?
-> **Use this page when:** adding linkgress-orm to a project, choosing the driver package, fixing a missing-module or TypeScript setup error, declaring the dependency in a library. **Look elsewhere when:** configuring a client (pool size, timeouts, sessions) → [Database Clients](./database-clients.md); writing the first entities and queries → [Getting Started](./getting-started.md)
+> **For agents:** Which packages does a project need for linkgress-orm, per driver and runtime, how do I check that the install works, and how do I compile a program that uses it with Bun?
+> **Use this page when:** adding linkgress-orm to a project, choosing the driver package, building an executable with `bun compile` (AOT), fixing a missing-module or TypeScript setup error, declaring the dependency in a library. **Look elsewhere when:** configuring a client (pool size, timeouts, sessions) → [Database Clients](./database-clients.md); writing the first entities and queries → [Getting Started](./getting-started.md)
 > **Key APIs:** `PgClient`, `PostgresClient`, `BunClient`, `PGliteClient`, `createInMemoryDatabase()`
 
 ## Install the core package
@@ -10,8 +10,10 @@
 npm install linkgress-orm
 ```
 
-- Current version: 1.0.32. The package ships CommonJS (`dist/index.js`, ES2020) with type
-  declarations; `package.json` requires Node.js 16 or later. It also runs under Bun.
+- The package ships CommonJS (`dist/index.js`, ES2020) with type declarations; `package.json`
+  requires Node.js 16 or later. It also runs under Bun.
+- Since 1.0.50 it also ships its TypeScript source (`src/`), which only Bun's ahead-of-time compiler
+  loads: see [Compile ahead of time with Bun](#compile-ahead-of-time-with-bun-bun-compile).
 - No database driver is a hard dependency. `pg`, `postgres` and `@electric-sql/pglite` are optional
   peer dependencies (`^8.0.0`, `^3.0.0`, `^0.5.0`): install the one whose client you construct.
 - A client loads its driver with `require()` when it is constructed, not when `linkgress-orm` is
@@ -162,6 +164,63 @@ LIMIT 1
 3 statements, 3 round trips. On a second run the `CREATE TABLE IF NOT EXISTS` changes nothing and
 the insert adds `id` 2.
 
+## Compile ahead of time with Bun: `bun compile`
+
+`bun compile` (Bun 1.5 or later; Bun calls its ahead-of-time compiler experimental) turns a program and the packages it
+uses into one executable of machine code. linkgress-orm comes ready for it since 1.0.50, with nothing to set up. The
+program above:
+
+```bash
+bun compile ./verify.ts                               # writes ./verify (verify.exe on Windows)
+DATABASE_URL=postgres://localhost:5432/app ./verify   # prints the row it inserted
+```
+
+The executable runs on its own: without Bun, `node_modules` or the sources. `bun build --compile --aot` is the same
+build, and `bun run --aot` and `bun test --aot` compile linkgress the same way.
+
+**How it works.** `package.json` maps every import path of the package to its TypeScript source under the `aot` export
+condition, which only Bun's ahead-of-time compiler sets, so linkgress is compiled with its types. Node.js, `bun run`,
+`bun build` without `--aot`, bundlers and the TypeScript compiler load `dist/`, as before. The package holds no machine
+code: Bun compiles a whole program at once, for one platform.
+
+**What works in the executable:**
+
+| Part | In the executable |
+|---|---|
+| `PgClient`, `PostgresClient`, `BunClient`, queries, transactions, `ensureCreated()`, `migrate()` | works |
+| `createInMemoryDatabase()`, `startInMemoryDatabaseThread()` | works |
+| `PGliteClient` | works with PGlite's data files embedded: `--asset ./node_modules/@electric-sql/pglite/dist`. Without them PGlite fails with `ENOENT` on `pglite.data` |
+| Migration files (`MigrationRunner`) | `Cannot load '…': it isn't in this executable`: the runner loads each file from disk. Run migrations with `bun` as a step of their own, or build the program that runs them with `--aot-allow-code-from-disk` and ship the `.ts` files |
+| `--minify` | works |
+| `--no-compile-function-source`, `--sourcemap=external`, `--obfuscate` | **not supported:** they remove the source text of functions, where linkgress reads the property name of `e => e.id`. Constructing the context throws `Could not extract property name from selector` |
+
+The build warns about what it cannot follow: optional packages that are not installed (`pg-native`,
+`@electric-sql/pglite`) and the `require()` of migration files. These warnings do not stop it. A type error in your own
+code does: `bun compile` checks the program's types first.
+
+**Keep it to one linkgress.** Two setups put a second copy, the one from `dist/`, beside the compiled source, and what one
+copy builds the other refuses (`exists() expects a subquery …`):
+
+- **A tsconfig `paths` entry that leads to the package's folder**, like `"linkgress-orm": ["./node_modules/linkgress-orm"]`.
+  It goes around the `exports` map, while `linkgress-orm/dist/…` and the files of another tsconfig still follow it. Remove
+  the entry, or point it to `./node_modules/linkgress-orm/src/index.ts` in a tsconfig for the compiled build only, passed
+  with `--tsconfig-override`.
+- **`bun test --aot` when a file of the run may load a module twice** (warnings `TS100078` and `TS100079`:
+  `resetModules()`, an import with a query string, packages like `import-fresh`). Bun 1.5.0 then looks up a test file's own
+  imports without the `aot` condition. Pass it yourself: `bun test --aot --conditions aot`.
+
+**What it brings.** Measured with a client that answers at once, so only linkgress's own work counts (Bun 1.5.0, Windows
+x64, medians of 9 runs):
+
+| | `bun run` | `bun compile` |
+|---|---|---|
+| First query done after the start of the process | 186 ms | 11 ms |
+| Memory of the process | 148 MB | 50 MB |
+
+A warm program spends about as long on a query either way: building it and mapping its rows took up to 15 % less CPU
+time in the compiled one. What makes queries cheaper, compiled or not, are two switches: [Build the SQL of a query
+once](./guides/configuration.md#build-the-sql-of-a-query-once-statementcache).
+
 ## Declare the dependency in a library
 
 A library built on linkgress-orm should leave the driver choice to the application, as
@@ -232,6 +291,9 @@ To work on linkgress-orm itself (its test suite, its devDependencies), see
 - **Don't** pass a postgres.js `transform` option to the instance a `PostgresClient` uses → **Do** leave column
   transforms off: they rename result columns before linkgress reads them (with `column: c => c.toLowerCase()` a
   two-field projection returned `[{}]`; [Database Clients](./database-clients.md#do-not-use-postgresjs-transform)).
+- **Don't** build an executable with `--sourcemap=external`, `--obfuscate` or `--no-compile-function-source` → **Do** use
+  `bun compile` without them (`--minify` is fine): they strip the source text of functions, and the model build fails
+  with `Could not extract property name from selector`.
 - **Don't** end a script without `await db.dispose()` → **Do** call it once at shutdown: it closes the pool the client
   created, so the process can exit.
 

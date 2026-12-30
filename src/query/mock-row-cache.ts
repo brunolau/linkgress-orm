@@ -31,6 +31,9 @@ export class MockRowCache {
   private static modelIds = new WeakMap<object, number>();
   private static nextModelId = 1;
 
+  /** Per kind of row: the prototype a schema's rows had last, and the registry it was built with. */
+  private static bySchema = new Map<string, WeakMap<object, { registry: object | undefined; prototype: object }>>();
+
   private constructor() {
     // static class — never instantiated
   }
@@ -42,6 +45,11 @@ export class MockRowCache {
 
   static isEnabled(): boolean {
     return MockRowCache.enabled;
+  }
+
+  /** Whether a prototype built now is kept, and so shared by the rows of later queries. @internal */
+  static keeps(): boolean {
+    return MockRowCache.enabled && MockRowCache.prototypes.size < MockRowCache.MAX_ENTRIES;
   }
 
   /**
@@ -65,6 +73,35 @@ export class MockRowCache {
     }
 
     return cached;
+  }
+
+  /**
+   * {@link getOrBuild} for a row that is its table's alone (no join in its signature): the prototype is remembered
+   * at the schema object, so a query builds no key for a table it has seen. The key — model and table name — is what
+   * two contexts of one class share the prototype by.
+   */
+  static getOrBuildForSchema(kind: string, schema: { name: string }, registry: object | undefined, build: () => object): object {
+    if (!MockRowCache.enabled) {
+      return build();
+    }
+
+    let known = MockRowCache.bySchema.get(kind);
+
+    if (known === undefined) {
+      known = new WeakMap();
+      MockRowCache.bySchema.set(kind, known);
+    }
+
+    const entry = known.get(schema);
+
+    if (entry !== undefined && entry.registry === registry) {
+      return entry.prototype;
+    }
+
+    const prototype = MockRowCache.getOrBuild(`${kind}|${MockRowCache.modelKey(registry)}|${schema.name}`, build);
+    known.set(schema, { registry, prototype });
+
+    return prototype;
   }
 
   /**
@@ -107,5 +144,6 @@ export class MockRowCache {
   static reset(): void {
     MockRowCache.enabled = false;
     MockRowCache.prototypes.clear();
+    MockRowCache.bySchema.clear();
   }
 }

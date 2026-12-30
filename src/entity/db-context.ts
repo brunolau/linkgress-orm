@@ -45,7 +45,8 @@ import { columnCastType, isStringCastType } from '../query/column-cast-type';
 import { CteRootQueryBuilder } from '../query/cte-root-query';
 import { AliasedScope } from '../query/aliased-scope';
 import { SetQueryBuilder } from '../query/set-returning';
-import { selectingOnlyColumns } from '../query/sql-functions';
+import { selectingOnlyColumns, withRowOnDemand } from '../query/sql-functions';
+import { RowOnDemand } from '../query/row-on-demand';
 import type { Subquery } from '../query/subquery';
 import type { UnionQueryBuilder } from '../query/union-builder';
 import type { FutureQuery, FutureSingleQuery, FutureCountQuery } from '../query/future-query';
@@ -202,8 +203,11 @@ const selectAllColumnNames = new WeakMap<object, string[]>();
 
 /** @internal — also the row a query builder over a whole table starts from (see QueryBuilder.selectAllRow). */
 export function createSelectAllRow(schema: any, source: any): any {
-  const result: any = Object.create(getSelectAllRelationPrototype(schema));
+  return fillSelectAllRow(Object.create(getSelectAllRelationPrototype(schema)), schema, source);
+}
 
+/** Gives `result` — an object over the schema's navigation prototype — the row's columns. */
+function fillSelectAllRow(result: any, schema: any, source: any): any {
   Object.defineProperty(result, SELECT_ALL_SOURCE, {
     value: source,
     enumerable: false,
@@ -225,6 +229,74 @@ export function createSelectAllRow(schema: any, source: any): any {
   }
 
   return result;
+}
+
+/** The properties a select-all row reads through its mock row: every column and every navigation of the schema. */
+const selectAllNames = new WeakMap<object, ReadonlySet<string | symbol>>();
+
+/**
+ * The select-all row of {@link createSelectAllRow}, read on demand: what a callback over a whole table is handed
+ * (`table.where(…).select(b => …)`).
+ *
+ * The full row holds a ref per column of the table, built anew for every evaluation of a selector that reads three
+ * of them — the largest part of building a query over a wide table. Here a column (a navigation) is read off the
+ * query's mock row when the callback reads it. The first operation that looks at the row as an object
+ * (`{ ...b }`, `Object.keys(b)`, an assignment) makes the target the full row, and this handler gives up its
+ * traps: from then on every operation is the full row's own.
+ */
+class SelectAllRowOnDemand extends RowOnDemand {
+  constructor(
+    private readonly schema: any,
+    private readonly names: ReadonlySet<string | symbol>,
+    private readonly source: any
+  ) {
+    super();
+  }
+
+  protected holds(name: string | symbol): boolean {
+    return this.names.has(name);
+  }
+
+  protected read(name: any): unknown {
+    return this.source[name];
+  }
+
+  protected define(row: any): void {
+    fillSelectAllRow(row, this.schema, this.source);
+  }
+}
+
+function selectAllRowOnDemand(schema: any, source: any): any {
+  let names = selectAllNames.get(schema);
+
+  if (names === undefined) {
+    names = new Set([...Object.keys(schema.columns), ...Object.keys(schema.relations)]);
+    selectAllNames.set(schema, names);
+  }
+
+  return new Proxy(Object.create(getSelectAllRelationPrototype(schema)), new SelectAllRowOnDemand(schema, names, source));
+}
+
+/** One select-all selector per schema (see {@link selectAllSelectorOf}). */
+const selectAllSelectors = new WeakMap<object, (row: any) => any>();
+
+/**
+ * The selector of a query over a whole table: `row => createSelectAllRow(schema, row)`, one per schema. It projects
+ * columns only (SELECTS_ONLY_COLUMNS), so there is no condition in it to project as a boolean, and a callback over
+ * it reads the row on demand (ROW_ON_DEMAND). @internal
+ */
+export function selectAllSelectorOf(schema: any): (row: any) => any {
+  let selector = selectAllSelectors.get(schema);
+
+  if (selector === undefined) {
+    selector = withRowOnDemand(
+      (row: any) => createSelectAllRow(schema, row),
+      (row: any) => selectAllRowOnDemand(schema, row)
+    );
+    selectAllSelectors.set(schema, selector);
+  }
+
+  return selector;
 }
 
 /**
@@ -470,9 +542,9 @@ export interface QueryOptions {
    * How many stack frames to capture per query for the slow-query report
    * (`SlowQueryInfo.stack`). The capture happens on EVERY query while slow-query
    * detection is active — it is the price of knowing the caller when one turns out
-   * slow — and its cost grows with the depth captured (~1 ms per 50 queries at the
-   * default depth on a deep async call chain). Lower it on hot paths, or set `0` to
-   * skip the capture entirely (the callback still fires, with an empty stack).
+   * slow. Measured 25 frames deep: about 1 µs per query on Bun and 7 µs on Node.js,
+   * where it grows with the depth captured (2.7 µs with `10`). Lower it on hot paths,
+   * or set `0` to skip the capture entirely (the callback still fires, with an empty stack).
    * Default: 50.
    */
   slowQueryStackTraceLimit?: number;
@@ -559,14 +631,9 @@ function stackFrameFile(line: string): string | undefined {
  * frames survive the internal frames sitting above them.
  */
 function captureStackHolder(stackTraceLimit: number): { stack?: string } {
-  const holder: { stack?: string } = {};
   const previousLimit = Error.stackTraceLimit;
-  Error.stackTraceLimit = stackTraceLimit;
-  if (typeof Error.captureStackTrace === 'function') {
-    Error.captureStackTrace(holder, captureStackHolder);
-  } else {
-    holder.stack = new Error().stack;
-  }
+  Error.stackTraceLimit = stackTraceLimit + 1; // and this function's own frame, dropped with the internal ones
+  const holder = new Error();
   Error.stackTraceLimit = previousLimit;
   return holder;
 }
@@ -656,6 +723,9 @@ export class TimeTracer {
   private currentPhase: string = '';
   private phaseStartTime: number = 0;
   private phases: Record<string, number> = {};
+
+  /** The tracer of every query that is not traced: it holds nothing. @internal */
+  static readonly OFF = new TimeTracer(false);
 
   constructor(private enabled: boolean, private logger?: (message: string, section?: LogSection) => void) {
     if (enabled) {
@@ -869,6 +939,26 @@ export class QueryExecutor {
    */
   withPreparedStatements(prepare: boolean): QueryExecutor {
     return new QueryExecutor(this.client, this.options, this.overrideTimeoutMs, this.overrideExpectedMs, prepare);
+  }
+
+  /**
+   * What `.withTimeout()`, `.withExpectedExecutionTime()` and `.withPreparedStatements()` set on this executor, for a
+   * statement that runs on another context's `client` — `base` is that context's executor, and what comes back when
+   * nothing is set.
+   * @internal
+   */
+  settingsOver(client: DatabaseClient, base: QueryExecutor | undefined): QueryExecutor | undefined {
+    if (this.overrideTimeoutMs === undefined && this.overrideExpectedMs === undefined && this.overridePrepare === undefined) {
+      return base;
+    }
+
+    return new QueryExecutor(
+      client,
+      base?.options,
+      this.overrideTimeoutMs ?? base?.overrideTimeoutMs,
+      this.overrideExpectedMs ?? base?.overrideExpectedMs,
+      this.overridePrepare ?? base?.overridePrepare
+    );
   }
 
   /** Whether slow-query detection is active (a callback is configured). */
@@ -2286,6 +2376,73 @@ function int8Param(name: string, value: unknown): string {
   return String(value);
 }
 
+/**
+ * The table accessors of a transaction's context, each made when it is first asked for: a model has hundreds of
+ * tables, a transaction uses a few.
+ */
+class TransactionTables {
+  private readonly made = new Map<string, TableAccessor<any>>();
+
+  constructor(
+    /** The accessors of the context the outermost transaction was opened on. */
+    readonly root: ReadonlyMap<string, TableAccessor<any>>,
+    private readonly bind: (table: TableAccessor<any>) => TableAccessor<any>
+  ) {}
+
+  get(name: string): TableAccessor<any> | undefined {
+    let table = this.made.get(name);
+
+    if (table === undefined) {
+      const root = this.root.get(name);
+
+      if (root !== undefined) {
+        table = this.bind(root);
+        this.made.set(name, table);
+      }
+    }
+
+    return table;
+  }
+}
+
+/** By the accessors of the context they were opened on, see transactionPrototypeOf. */
+const transactionPrototypes = new WeakMap<ReadonlyMap<string, TableAccessor<any>>, object>();
+
+/**
+ * What the contexts of a context's transactions inherit: what that context does (the methods and getters of its
+ * class), and a getter for each table that is a property of the context itself. A DatabaseContext subclass has getters
+ * of its own for its tables (`get users()`), which call `this.table()`.
+ */
+const transactionPrototypeOf = (context: object, tables: ReadonlyMap<string, TableAccessor<any>>): object => {
+  let prototype = transactionPrototypes.get(tables);
+
+  if (prototype === undefined) {
+    const inherited = Object.getPrototypeOf(context);
+    prototype = Object.create(inherited) as object;
+
+    for (const key of tables.keys()) {
+      if (Object.getOwnPropertyDescriptor(inherited, key)?.get) {
+        continue;
+      }
+
+      Object.defineProperty(prototype, key, {
+        get(this: any) {
+          return this.tableAccessors.get(key);
+        },
+        set(this: any, value: unknown) {
+          Object.defineProperty(this, key, { value, writable: true, enumerable: true, configurable: true });
+        },
+        enumerable: true,
+        configurable: true,
+      });
+    }
+
+    transactionPrototypes.set(tables, prototype);
+  }
+
+  return prototype;
+};
+
 export class DataContext<TSchema extends ContextSchema = any> {
   protected client: DatabaseClient;
   /**
@@ -2570,6 +2727,11 @@ export class DataContext<TSchema extends ContextSchema = any> {
     return { strings: false, literal: toPgArrayLiteral(unique) };
   }
 
+  /** What the statements of this context run on. @internal */
+  _connection(): { client: DatabaseClient; executor: QueryExecutor | undefined } {
+    return { client: this.client, executor: this.executor };
+  }
+
   /** Run a lock statement through the context's executor (logging, slow-query hooks) when it has one. */
   private runLockStatement(sql: string, params: any[]): Promise<QueryResult> {
     return this.executor ? this.executor.query(sql, params) : this.client.query(sql, params);
@@ -2774,8 +2936,10 @@ export class DataContext<TSchema extends ContextSchema = any> {
    * outlive the transaction (`runtimeSequence()`).
    */
   protected createTransactionalContext(txClient: DatabaseClient, queryOptionsOverride?: Partial<QueryOptions>): this {
+    const tables: unknown = this.tableAccessors;
+    const rootTables = tables instanceof TransactionTables ? tables.root : this.tableAccessors;
     // Create new instance preserving the prototype chain (including subclass methods/getters)
-    const txContext = Object.create(Object.getPrototypeOf(this)) as this;
+    const txContext = Object.create(transactionPrototypeOf(this, rootTables)) as this;
 
     // Set up the transactional client
     txContext.client = txClient;
@@ -2796,25 +2960,14 @@ export class DataContext<TSchema extends ContextSchema = any> {
       (txContext as any).executor = new QueryExecutor(txClient, effectiveOptions);
     }
 
-    // Create fresh table accessors bound to the transactional client
-    (txContext as any).tableAccessors = new Map();
-    for (const [key, accessor] of this.tableAccessors) {
-      const newAccessor = new TableAccessor(
-        (accessor as any).tableBuilder,
-        txClient,
-        this.schemaRegistry,
-        (txContext as any).executor,
-        effectiveOptions?.collectionStrategy
-      );
-      (txContext as any).tableAccessors.set(key, newAccessor);
-
-      // Only attach as direct property if not a getter on the prototype
-      // (DatabaseContext subclasses use getters like `get users()` that call this.table())
-      const descriptor = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(this), key);
-      if (!descriptor?.get) {
-        (txContext as any)[key] = newAccessor;
-      }
-    }
+    // Fresh table accessors bound to the transactional client
+    (txContext as any).tableAccessors = new TransactionTables(rootTables, table => new TableAccessor(
+      (table as any).tableBuilder,
+      txClient,
+      this.schemaRegistry,
+      (txContext as any).executor,
+      effectiveOptions?.collectionStrategy
+    ));
 
     // Copy subclass-specific fields (for DatabaseContext)
     if ('modelConfig' in this) {
@@ -4481,7 +4634,7 @@ export class DbEntityTable<TEntity extends DbEntity> {
   private selectAllQuery(): unknown {
     const schema = this._getSchema();
 
-    return this.context.getTable(this.tableName).select(selectingOnlyColumns((e: any) => createSelectAllRow(schema, e)));
+    return this.context.getTable(this.tableName).select(selectAllSelectorOf(schema));
   }
 
   /**
@@ -4521,7 +4674,7 @@ export class DbEntityTable<TEntity extends DbEntity> {
     // Own enumerable columns + navigation getters inherited from the per-schema prototype
     // (see createSelectAllRow): the chained-selector surface is unchanged, the default
     // projection stays columns-only.
-    const allColumnsSelector = selectingOnlyColumns((e: any) => createSelectAllRow(schema, e));
+    const allColumnsSelector = selectAllSelectorOf(schema);
 
     const queryBuilder = this.context.getTable(this.tableName)
       .where(condition as any)
@@ -4610,7 +4763,7 @@ export class DbEntityTable<TEntity extends DbEntity> {
   private asEntityQueryable(): IEntityQueryable<TEntity> {
     const schema = this._getSchema();
     // See createSelectAllRow for the shape (own enumerable columns, inherited navigations).
-    const allColumnsSelector = selectingOnlyColumns((e: any) => createSelectAllRow(schema, e));
+    const allColumnsSelector = selectAllSelectorOf(schema);
 
     const queryBuilder = this.context.getTable(this.tableName).select(allColumnsSelector);
     return queryBuilder as any as IEntityQueryable<TEntity>;

@@ -18,6 +18,7 @@ table row links for every option, the [API Index](./api-index.md) to confirm a m
 |---|---|
 | set up linkgress-orm: install, entities, a context, the schema, the first queries | [Getting Started](./getting-started.md) |
 | install the right driver package, or fix a setup error | [Installation](./installation.md) |
+| compile a program into one executable with Bun (AOT) | [Installation](./installation.md#compile-ahead-of-time-with-bun-bun-compile) |
 | pick the call that reads or writes a data need in the fewest statements | [Choosing the Right Query](./choosing-the-right-query.md) |
 | check a method's exact name and signature, or which object has it | [API Index](./api-index.md#which-object-has-which-method) |
 | look up a table, column, relation or seed row of the docs' example model | [Example Model and Seed Data](./example-model.md) |
@@ -35,7 +36,7 @@ table row links for every option, the [API Index](./api-index.md) to confirm a m
 | turn a JS list, JS rows or a jsonb document into rows | [Set-returning Functions](./guides/set-returning-functions.md#decide-which-function-which-source) |
 | write a cast, CASE, a NULL default, a string, date, JSONB or array expression | [SQL Expression Helpers](./guides/sql-expressions.md#pick-a-helper-for-the-job) |
 | send several independent reads, or a page and its total, in one round trip | [Batching and Prepared Queries](./guides/batching-and-prepared-queries.md#choose-the-right-tool) |
-| run one query shape many times with new values (a hot path) | [Batching and Prepared Queries: pick the tool by client](./guides/batching-and-prepared-queries.md#run-one-query-shape-many-times-pick-the-tool-by-client) (`prepare()` or `preparedStatements`) |
+| run one query shape many times with new values (a hot path) | [Batching and Prepared Queries: pick the tool](./guides/batching-and-prepared-queries.md#run-one-query-shape-many-times-pick-the-tool) (`StatementCache`, `prepare()`, `preparedStatements`) |
 | insert, upsert, update or delete rows, or replace a per-row write loop | [Inserts, Updates, Upserts and Deletes](./guides/insert-update-guide.md#choose-a-write) |
 | read back what a write changed in the same statement | [Inserts, Updates, Upserts and Deletes: `.returning()`](./guides/insert-update-guide.md#read-back-what-a-write-changed-returningselector) |
 | send several independent writes in one round trip, with legs that may not fit the statement | [Inserts, Updates, Upserts and Deletes: `MutationBatch`](./guides/insert-update-guide.md#run-independent-writes-in-one-round-trip-mutationbatch), [`ifFits`](./guides/insert-update-guide.md#register-a-leg-only-when-the-statement-can-carry-it-iffits-since-1032) |
@@ -53,13 +54,13 @@ table row links for every option, the [API Index](./api-index.md) to confirm a m
 - [Choosing the Right Query](./choosing-the-right-query.md) — golden rules, reading and writing decision tables and recipes: the call with the fewest statements for each data need, its SQL, and the alternative it replaces.
 - [API Index](./api-index.md) — every export and builder method, one line each: abridged signature, guide link, `since` version; which object has which method; `QueryOptions` defaults; error messages.
 - [Getting Started](./getting-started.md) — from `npm install` to typed queries on a `User` / `Post` model, every statement shown.
-- [Installation](./installation.md) — packages per driver and runtime, a verified install program, library peer dependencies, TypeScript settings, setup errors.
+- [Installation](./installation.md) — packages per driver and runtime, a verified install program, compiling ahead of time with Bun, library peer dependencies, TypeScript settings, setup errors.
 - [Example Model and Seed Data](./example-model.md) — the `AppDatabase` every example queries: tables, columns, relations, indexes, seed rows, and how to rebuild it.
 
 ## Reading data
 
 - [Querying](./guides/querying.md) — terminals, projections, `where()` and NULL semantics, list matching, text search, ordering, paging, navigations, collections (a mapped column compared and aggregated through its mapper), joins, `agg`, `groupBy()` (a group's members and distinct counts: `g.arrayAgg()`, `g.countDistinct()`), window functions, unions, row locks, raw SQL.
-- [Batching and Prepared Queries](./guides/batching-and-prepared-queries.md) — `QueryBatch` (several reads, a page and its total, or a union's count and first row, in one round trip), `future()`, `FutureQueryRunner`, `prepare()` with `sql.placeholder()`.
+- [Batching and Prepared Queries](./guides/batching-and-prepared-queries.md) — `QueryBatch` (several reads, a page and its total, or a union's count and first row, in one round trip), `future()`, `FutureQueryRunner`, `prepare()` with `sql.placeholder()` (also in a transaction or a batch), and which tool keeps a repeated query's SQL.
 - [Collection Strategies](./collection-strategies.md) — how collections render under `lateral` (default), `cte` and `temptable`: SQL, round trips per driver, measurements, foreign-key indexes.
 - [Lateral Navigation Joins](./guides/lateral-navigation-joins.md) — `lateralJoin()` (since 1.0.23): one reference navigation as a per-row key probe instead of a plain join.
 - [Subqueries](./guides/subquery-guide.md) — `exists()` / `notExists()`, `inSubquery()`, `eqAnySubquery()`, scalar subqueries, derived-table joins, and when a join, a collection or a CTE fits better.

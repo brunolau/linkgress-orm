@@ -1,3 +1,4 @@
+import type { StatementShape } from './statement-shape';
 import type { DbColumn } from '../entity/db-column';
 import { toPgArrayLiteral } from '../types/custom-types';
 import {
@@ -23,6 +24,7 @@ import {
   varcharTypeName,
   WhereConditionBase,
 } from './conditions';
+import { getterOf } from './query-utils';
 import { readerThrough } from './shared-values';
 import { chunkJsonBuildArgs, JSON_BUILD_OBJECT_MAX_PAIRS, jsonTextSpliceParts, POSTGRES_FUNC_MAX_ARGS, usesSqlJsonConstructors } from './sql-utils';
 
@@ -223,7 +225,7 @@ function requireOperand(name: string, value: unknown): void {
  * db.orders.where(o => gt(cast(jsonbPathText(o.payload, 'qty'), 'integer'), 5))
  * cast(42, 'bigint')                    // CAST($1 AS bigint), params [42]
  */
-export function cast<T = unknown>(value: SqlOperand, pgType: PgCastType): SqlFragment<T> {
+export function cast<T = unknown>(value: SqlOperand | Placeholder<any>, pgType: PgCastType): SqlFragment<T> {
   return castTo<T>(value, pgType);
 }
 
@@ -413,6 +415,13 @@ class BoundParameter<T> extends SqlFragment<T> {
     super([], [], DRIVER_VALUE_MAPPER);
   }
 
+  /** @internal */
+  override writeShape(shape: StatementShape): void {
+    shape.atom(this.constructor);
+    shape.atom(this.castType);
+    shape.bound(this.boundValue);
+  }
+
   override buildSql(context: SqlBuildContext): string {
     context.params.push(this.boundValue);
     const marker = `$${context.paramCounter++}`;
@@ -514,27 +523,32 @@ export function projectConditionValues<T>(selection: T): T {
 }
 
 function projectConditionValue(value: unknown, depth: number): unknown {
+  if (value === null || typeof value !== 'object' || '__dbColumnName' in value) {
+    return value;
+  }
+
   if (value instanceof WhereConditionBase) {
     return value instanceof SqlFragment ? value : asBoolean(value);
   }
 
-  if (!isPlainObject(value) || depth > 16 || '__dbColumnName' in value || '__collectionResult' in value) {
+  if (!isPlainObject(value) || depth > 16 || '__collectionResult' in value) {
     return value;
   }
 
   let copy: Record<string, unknown> | undefined;
+  let first = true;
 
-  for (const key of Object.keys(value)) {
-    const descriptor = Object.getOwnPropertyDescriptor(value, key)!;
-
-    if (!('value' in descriptor)) {
-      // Accessor-built (a mock row): never materialize or copy it
-      return copy ?? value;
+  for (const key in value) {
+    // Accessor-built (a mock row — its first property tells): never materialize or copy it
+    if (first && getterOf(value, key) !== undefined) {
+      return value;
     }
 
-    const projected = projectConditionValue(descriptor.value, depth + 1);
+    first = false;
+    const held = value[key];
+    const projected = projectConditionValue(held, depth + 1);
 
-    if (projected !== descriptor.value) {
+    if (projected !== held) {
       copy ??= { ...value };
       copy[key] = projected;
     }
@@ -554,6 +568,18 @@ export const SELECTS_ONLY_COLUMNS = Symbol('linkgress.selectsOnlyColumns');
 /** Marks `selector` as projecting only its row's columns (see {@link SELECTS_ONLY_COLUMNS}). @internal */
 export function selectingOnlyColumns<F extends (...args: any[]) => any>(selector: F): F {
   (selector as any)[SELECTS_ONLY_COLUMNS] = true;
+  return selector;
+}
+
+/** On a select-all selector: `(mockRow) => row`, the row it returns read on demand (see selectAllSelectorOf). @internal */
+export const ROW_ON_DEMAND = Symbol('linkgress.rowOnDemand');
+
+/** Marks `selector` — a table's select-all — and gives it the on-demand form of its row. @internal */
+export function withRowOnDemand(selector: (row: any) => any, onDemand: (row: any) => any): (row: any) => any {
+  selectingOnlyColumns(selector);
+  (selector as any).__projectsConditions = true; // columns only: no condition to project
+  (selector as any)[ROW_ON_DEMAND] = onDemand;
+
   return selector;
 }
 
@@ -592,6 +618,12 @@ interface CaseBranch {
 class BareCondition extends SqlFragment<boolean> {
   constructor(private readonly condition: WhereConditionBase) {
     super([], []);
+  }
+
+  /** @internal */
+  override writeShape(shape: StatementShape): void {
+    shape.atom(this.constructor);
+    shape.node(this.condition);
   }
 
   override buildSql(context: SqlBuildContext): string {
@@ -1951,6 +1983,13 @@ export class AggregateFragment<T> extends SqlFragment<T> {
       ...this.spec,
       filter: this.spec.filter === undefined ? accepted : and(this.spec.filter, accepted),
     });
+  }
+
+  /** @internal */
+  override writeShape(shape: StatementShape): void {
+    super.writeShape(shape);
+    shape.atom(this.spec.name);
+    shape.atom(this.spec.name === 'array_agg' && deliversElementsAsText(this.spec.argument));
   }
 
   /**

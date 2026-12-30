@@ -1,3 +1,5 @@
+import { StatementCache } from './statement-cache';
+import type { StatementShape } from './statement-shape';
 import type { DbColumn } from '../entity/db-column';
 import type { Subquery } from './subquery';
 import { toPgArrayLiteral } from '../types/custom-types';
@@ -270,7 +272,33 @@ export interface SqlBuildContext {
  * await query.execute({ userId: 10 });
  */
 export class Placeholder<TName extends string = string> {
-  constructor(public readonly name: TName) {}
+  /**
+   * @param bindsArray Whether a JS array is bound for it as one PostgreSQL array: it is cast to an array type. @internal
+   */
+  constructor(public readonly name: TName, readonly bindsArray: boolean = false) {}
+}
+
+/** The placeholders of a prepared query: name → its `$n`. @internal */
+export class PlaceholderSlots extends Map<string, number> {
+  /** Those a JS array is bound for as one PostgreSQL array, see {@link Placeholder.bindsArray}. */
+  readonly arrays = new Set<string>();
+}
+
+/** The `$n` of a placeholder: one name is one parameter, wherever it stands. */
+function placeholderSql(placeholder: Placeholder<any>, context: SqlBuildContext): string {
+  const placeholders = context.placeholders ??= new Map();
+  let index = placeholders.get(placeholder.name);
+
+  if (index === undefined) {
+    index = context.paramCounter++;
+    placeholders.set(placeholder.name, index);
+  }
+
+  if (placeholder.bindsArray && placeholders instanceof PlaceholderSlots) {
+    placeholders.arrays.add(placeholder.name);
+  }
+
+  return `$${index}`;
 }
 
 /**
@@ -366,6 +394,36 @@ export abstract class WhereConditionBase {
     return [];
   }
 
+  /** Writes down what `buildSql()` renders, see StatementShape: a class that says nothing is built every time. @internal */
+  writeShape(shape: StatementShape): void {
+    shape.refuse(`${this.constructor.name} has no shape`);
+  }
+
+  /** What `getDbColumnName()` renders. */
+  protected writeField(shape: StatementShape, field: unknown): void {
+    if (typeof field !== 'object' || field === null) {
+      shape.atom('§name');
+      shape.atom(field);
+    } else if (field instanceof SqlFragment || isSubqueryOperand(field)) {
+      shape.node(field);
+    } else {
+      shape.ref(field);
+    }
+  }
+
+  /** What `getRightSide()` renders. */
+  protected writeOperand(shape: StatementShape, value: unknown, sourceField: unknown): void {
+    if (value instanceof Placeholder) {
+      shape.refuse('placeholder');
+    } else if (value instanceof SqlFragment || isSubqueryOperand(value)) {
+      shape.node(value);
+    } else if (this.isFieldRef(value)) {
+      shape.ref(value);
+    } else {
+      shape.bound(applyToDriverMapper(value, getComparisonMapper(sourceField)));
+    }
+  }
+
   /**
    * Helper to check if a value is a FieldRef
    */
@@ -428,19 +486,7 @@ export abstract class WhereConditionBase {
   protected getRightSide<V>(value: FieldLike<V> | V | Placeholder<any>, context: SqlBuildContext, sourceField?: FieldLike<V> | string): string {
     // Check if value is a named placeholder for prepared statements
     if (value instanceof Placeholder) {
-      // Track placeholder name and its parameter index
-      if (!context.placeholders) context.placeholders = new Map();
-
-      // Check if this placeholder was already encountered
-      const existingIndex = context.placeholders.get(value.name);
-      if (existingIndex !== undefined) {
-        // Reuse the same parameter index for duplicate placeholder names
-        return `$${existingIndex}`;
-      }
-
-      // First occurrence - assign new parameter index
-      context.placeholders.set(value.name, context.paramCounter);
-      return `$${context.paramCounter++}`;
+      return placeholderSql(value, context);
     }
 
     if (typeof value === 'object' && value !== null) {
@@ -488,6 +534,18 @@ export abstract class WhereComparisonBase<V = any> extends WhereConditionBase {
     protected value?: FieldLike<V> | V | Placeholder<any>
   ) {
     super();
+  }
+
+  /** @internal */
+  override writeShape(shape: StatementShape): void {
+    shape.atom(this.constructor);
+    this.writeField(shape, this.field);
+
+    if (this.value === undefined) {
+      shape.atom(-1);
+    } else {
+      this.writeOperand(shape, this.value, this.field);
+    }
   }
 
   /**
@@ -565,6 +623,27 @@ export class LogicalCondition extends WhereConditionBase {
   /** The conditions it ANDs — `undefined` for an or() or a not(). @internal */
   andedConditions(): readonly WhereConditionBase[] | undefined {
     return this.operator === 'and' ? this.conditions : undefined;
+  }
+
+  /** @internal */
+  override writeShape(shape: StatementShape): void {
+    shape.atom(this.constructor);
+    shape.atom(this.operator);
+    shape.atom(this.conditions.length);
+
+    if (this.operator === 'or') {
+      if (orUsesOpt && this.conditions.length > inArrayOptThreshold) {
+        shape.refuse('or() as a key membership');
+        return;
+      }
+
+      shape.atom(orUsesOpt ? inArrayOptThreshold : -1);
+    }
+
+    for (const condition of this.conditions) {
+      shape.atom(isRawSqlFragment(condition));
+      shape.node(condition);
+    }
   }
 
   buildSql(context: SqlBuildContext): string {
@@ -748,6 +827,17 @@ export class RawSqlCondition extends WhereConditionBase {
     super();
   }
 
+  /** @internal */
+  override writeShape(shape: StatementShape): void {
+    shape.atom(this.constructor);
+    shape.atom(this.sql);
+    shape.atom(this.sqlParams.length);
+
+    for (const param of this.sqlParams) {
+      shape.bound(param);
+    }
+  }
+
   buildSql(context: SqlBuildContext): string {
     if (this.sqlParams.length > 0) {
       context.params.push(...this.sqlParams);
@@ -773,6 +863,17 @@ export class EqComparison<V = any> extends WhereComparisonBase<V> {
     return { field: this.field, value: this.value };
   }
 
+  /** @internal */
+  override writeShape(shape: StatementShape): void {
+    if (this.value === null) {
+      shape.atom(this.constructor);
+      this.writeField(shape, this.field);
+      shape.atom(-1);
+    } else {
+      super.writeShape(shape);
+    }
+  }
+
   /**
    * Override buildSql to handle null values correctly.
    * In SQL, `column = NULL` never matches anything (returns NULL, not TRUE).
@@ -791,6 +892,17 @@ export class EqComparison<V = any> extends WhereComparisonBase<V> {
 export class NeComparison<V = any> extends WhereComparisonBase<V> {
   protected getOperator(): string {
     return '!=';
+  }
+
+  /** @internal */
+  override writeShape(shape: StatementShape): void {
+    if (this.value === null) {
+      shape.atom(this.constructor);
+      this.writeField(shape, this.field);
+      shape.atom(-1);
+    } else {
+      super.writeShape(shape);
+    }
   }
 
   /**
@@ -905,6 +1017,25 @@ export class InComparison<V = any> extends WhereComparisonBase<V> {
     super(field, undefined);
   }
 
+  /** @internal */
+  override writeShape(shape: StatementShape): void {
+    shape.atom(this.constructor);
+
+    if (!Array.isArray(this.values) || this.values.length === 0) {
+      shape.atom(0);
+      this.writeField(shape, this.field);
+      return;
+    }
+
+    shape.atom(this.values.length);
+    this.writeField(shape, this.field);
+    const mapper = getComparisonMapper(this.field);
+
+    for (const value of this.values) {
+      shape.bound(mapper ? applyToDriverMapper(value, mapper) : value);
+    }
+  }
+
   buildSql(context: SqlBuildContext): string {
     // An empty list (or a non-array) matches no row, a NULL field included — decided BEFORE the field renders:
     // the constant never reads it, and a field that binds parameters (`coalesce(jsonbPathText(col, param(k)), '')`,
@@ -941,6 +1072,25 @@ export class NotInComparison<V = any> extends WhereComparisonBase<V> {
     private values: V[]
   ) {
     super(field, undefined);
+  }
+
+  /** @internal */
+  override writeShape(shape: StatementShape): void {
+    shape.atom(this.constructor);
+
+    if (!Array.isArray(this.values) || this.values.length === 0) {
+      shape.atom(0);
+      this.writeField(shape, this.field);
+      return;
+    }
+
+    shape.atom(this.values.length);
+    this.writeField(shape, this.field);
+    const mapper = getComparisonMapper(this.field);
+
+    for (const value of this.values) {
+      shape.bound(mapper ? applyToDriverMapper(value, mapper) : value);
+    }
   }
 
   buildSql(context: SqlBuildContext): string {
@@ -988,6 +1138,14 @@ export class BetweenComparison<V = any> extends WhereComparisonBase<V> {
     this.collectOperandRefs(this.min, refs);
     this.collectOperandRefs(this.max, refs);
     return refs;
+  }
+
+  /** @internal */
+  override writeShape(shape: StatementShape): void {
+    shape.atom(this.constructor);
+    this.writeField(shape, this.field);
+    this.writeOperand(shape, this.min, this.field);
+    this.writeOperand(shape, this.max, this.field);
   }
 
   buildSql(context: SqlBuildContext): string {
@@ -1274,9 +1432,14 @@ function arrayElementCast(column: unknown): string {
 
 /**
  * Serialize `values` into the single array-literal parameter both operators bind,
- * applying the column's `toDriver` mapper per element first (as `inArray` does).
+ * applying the column's `toDriver` mapper per element first (as `inArray` does). The list a prepared query's
+ * placeholder stands for is serialized by its execution, without the mapper, like every value of a placeholder.
  */
-function toArrayParameter<V>(column: unknown, values: readonly V[]): string {
+function toArrayParameter<V>(column: unknown, values: readonly V[] | Placeholder<any>): string | Placeholder<any> {
+  if (values instanceof Placeholder) {
+    return new Placeholder(values.name, true);
+  }
+
   const mapper = getComparisonMapper(column);
   return toPgArrayLiteral(
     mapper ? values.map(value => applyToDriverMapper(value, mapper)) : values
@@ -1317,7 +1480,7 @@ function toArrayParameter<V>(column: unknown, values: readonly V[]): string {
  */
 export function eqAny<V>(
   column: FieldLike<V> | DbColumn<V> | undefined,
-  values: readonly V[]
+  values: readonly V[] | Placeholder<any>
 ): SqlFragment<boolean> {
   return new SqlFragment<boolean>(
     ['(', ' = ANY(', `${arrayElementCast(column)}))`],
@@ -1339,7 +1502,7 @@ export function eqAny<V>(
  */
 export function neAll<V>(
   column: FieldLike<V> | DbColumn<V> | undefined,
-  values: readonly V[]
+  values: readonly V[] | Placeholder<any>
 ): SqlFragment<boolean> {
   return new SqlFragment<boolean>(
     ['(', ' <> ALL(', `${arrayElementCast(column)}))`],
@@ -1387,6 +1550,7 @@ export function setInArrayOptThreshold(threshold: number): void {
   }
 
   inArrayOptThreshold = threshold;
+  StatementCache.forget();
 }
 
 /**
@@ -1417,6 +1581,7 @@ export function setInArrayUsesOpt(enabled: boolean): void {
   }
 
   inArrayUsesOpt = enabled;
+  StatementCache.forget();
 }
 
 /**
@@ -1445,6 +1610,7 @@ export function setOrUsesOpt(enabled: boolean): void {
   }
 
   orUsesOpt = enabled;
+  StatementCache.forget();
 }
 
 /**
@@ -1487,6 +1653,8 @@ let inArrayPadBuckets: readonly number[] | null = null;
  * @internal
  */
 export function setInArrayPadBuckets(buckets: readonly number[] | null | undefined): void {
+  StatementCache.forget();
+
   if (buckets === null || buckets === undefined) {
     inArrayPadBuckets = null;
 
@@ -2266,6 +2434,13 @@ class JsonbArraySomeCondition extends WhereConditionBase {
     return refs;
   }
 
+  /** @internal */
+  override writeShape(shape: StatementShape): void {
+    shape.atom(this.constructor);
+    this.writeField(shape, this.jsonbField);
+    shape.node(this.innerCondition);
+  }
+
   buildSql(context: SqlBuildContext): string {
     let fieldSql: string;
     if (this.jsonbField instanceof SqlFragment) {
@@ -2574,6 +2749,10 @@ export function castTo<T = unknown>(value: unknown, pgType: PgCastType): SqlFrag
     return new SqlFragment<T>([`CAST(NULL AS ${type})`], [], DRIVER_VALUE_MAPPER);
   }
 
+  if (value instanceof Placeholder) {
+    return new SqlFragment<T>(['CAST(', ` AS ${type})`], [new Placeholder(value.name, type.endsWith(']'))], DRIVER_VALUE_MAPPER);
+  }
+
   const bound = isJsonTypeName(type) && isPlainSqlValue(value) && typeof value === 'object' && !(value instanceof Date)
     ? JSON.stringify(value)
     // A JS array cast to an array type binds as its array LITERAL — the form every driver accepts
@@ -2838,6 +3017,40 @@ export class SqlFragment<TValueType = any> extends WhereConditionBase {
     return typeof value === 'object' && value !== null && value.__isCteTableRef === true && typeof value.__cteName === 'string';
   }
 
+  /** @internal */
+  override writeShape(shape: StatementShape): void {
+    const parts = this.sqlParts;
+    const values = this.values;
+    shape.atom(this.constructor);
+    shape.texts(parts);
+    shape.atom(this.alias);
+    shape.atom(this.readType);
+    shape.mapper(this.mapper);
+
+    for (let i = 0; i < parts.length && i < values.length; i++) {
+      const value = values[i];
+
+      if (typeof value !== 'object' || value === null) {
+        shape.bound(value);
+      } else if (value instanceof RawSql) {
+        shape.atom('§raw');
+        shape.atom(value.value);
+      } else if (value instanceof Placeholder) {
+        shape.refuse('placeholder');
+      } else if (this.isCteTableRef(value)) {
+        shape.atom('§cte');
+        shape.atom(value.__cteName);
+        shape.atom(value.__tableAlias);
+      } else if (this.isFieldRef(value)) {
+        shape.ref(value);
+      } else if ('buildSql' in value && typeof (value as any).buildSql === 'function') {
+        shape.node(value);
+      } else {
+        shape.bound(value);
+      }
+    }
+  }
+
   /**
    * Build the SQL string with proper parameter placeholders
    */
@@ -2862,18 +3075,7 @@ export class SqlFragment<TValueType = any> extends WhereConditionBase {
         }
         // Check if value is a named placeholder for prepared statements
         else if (value instanceof Placeholder) {
-          if (!context.placeholders) context.placeholders = new Map();
-
-          // Check if this placeholder was already encountered
-          const existingIndex = context.placeholders.get(value.name);
-          if (existingIndex !== undefined) {
-            // Reuse the same parameter index for duplicate placeholder names
-            sql += `$${existingIndex}`;
-          } else {
-            // First occurrence - assign new parameter index
-            context.placeholders.set(value.name, context.paramCounter);
-            sql += `$${context.paramCounter++}`;
-          }
+          sql += placeholderSql(value, context);
         }
         // Check if value is a CTE table reference (DbCte.as()) - render as a FROM-clause identifier
         else if (this.isCteTableRef(value)) {
@@ -2931,7 +3133,7 @@ function sqlTemplate<TValueType = any>(
   strings: TemplateStringsArray,
   ...values: any[]
 ): SqlFragment<TValueType> {
-  const fragment = new SqlFragment<TValueType>(Array.from(strings), values);
+  const fragment = new SqlFragment<TValueType>(strings as unknown as string[], values);
   RAW_SQL_FRAGMENTS.add(fragment);
   return fragment;
 }

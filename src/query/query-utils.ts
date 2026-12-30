@@ -347,6 +347,12 @@ export function isForeignChainRef(ref: any, ownChainId: number | undefined): boo
   return ownChainId == null || ref.__chainId !== ownChainId;
 }
 
+/** Reads no value and, unlike a property descriptor, makes no object. */
+const lookupGetter: (this: object, key: PropertyKey) => (() => unknown) | undefined = (Object.prototype as any).__lookupGetter__;
+
+/** The getter `value[key]` is read through, its own or of a prototype — `undefined` for a plain value. @internal */
+export const getterOf = (value: object, key: PropertyKey): (() => unknown) | undefined => lookupGetter.call(value, key);
+
 /**
  * Refuse a subquery that correlates to an outer table AND joins a navigation of its own under
  * the same alias.

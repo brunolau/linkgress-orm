@@ -1,5 +1,7 @@
 import { applyBatchOverrides, FutureBatchMeta, FutureCountQuery, FutureQuery, FutureSingleQuery, reviveJsonRows } from './future-query';
 import type { BatchTypeOids } from './future-query';
+import { StatementCache } from './statement-cache';
+import { NO_NESTED_PATHS } from './statement-shape';
 import { DATE_STYLE_TYPE_OIDS, FIRST_USER_TYPE_OID, JSON_TEXT_TYPE_OIDS, JSON_TYPE_OID, TEXT_TRANSPORT_TYPE_OIDS } from '../database/typed-text';
 
 /**
@@ -166,6 +168,119 @@ function textsAndTypesSql(textColumns: readonly string[], typedColumns: readonly
   return `ARRAY[${texts.join(', ')}] AS x, ARRAY[${oids.join(', ')}] AS t`;
 }
 
+/** The types a client's values are sent as text for, and how the SQL of a batch names them. */
+interface TextTransport {
+  /** The types the client parses with parsers of its own (see DatabaseClient.customParsedTypeOids). */
+  readonly customOids: readonly number[];
+  readonly oids: ReadonlySet<number>;
+  /** Whether a text is rebuilt from the JSON form where that gives it back. */
+  readonly rebuildsFromJson: boolean;
+  /** The types the server sends the texts of, as an array. */
+  readonly typesArray: string;
+  /** Those of them a domain may be (see typesSql): the client's own below 16384. */
+  readonly domainOids: readonly number[];
+  /** Whether the client parses int4 itself: the number of a query then travels in the json, where that parser never sees it. */
+  readonly numbersInJson: boolean;
+}
+
+/** The type of the number a batch gives each of its queries. */
+const INT4_TYPE_OID = 23;
+
+/** The one of the last batch: an application's clients parse alike. */
+let lastTextTransport: TextTransport | undefined;
+
+/**
+ * The types a value is handed to the client as its text for: those JSON cannot carry as the drivers
+ * deliver them, and those this client parses with a parser of its own. The server sends the texts of
+ * those whose JSON form does not give their text back (see JSON_TEXT_TYPE_OIDS) — of every one of them
+ * when the client parses json itself: the envelope IS json, so its parser runs on the rows and may hand
+ * back a date's ISO JSON form already made into something else (a reviver's Date); no text is rebuilt
+ * from such rows.
+ */
+function textTransportFor(customOids: readonly number[]): TextTransport {
+  const last = lastTextTransport;
+
+  if (last !== undefined && last.customOids.length === customOids.length && last.customOids.every((oid, index) => oid === customOids[index])) {
+    return last;
+  }
+
+  const oids = new Set([...TEXT_TRANSPORT_TYPE_OIDS, ...customOids]);
+  const rebuildsFromJson = !oids.has(JSON_TYPE_OID);
+
+  return (lastTextTransport = {
+    customOids: [...customOids],
+    oids,
+    rebuildsFromJson,
+    typesArray: `'{${[...oids].filter((oid) => !rebuildsFromJson || !JSON_TEXT_TYPE_OIDS.has(oid)).join(',')}}'::oid[]`,
+    domainOids: [...oids].filter((oid) => oid < FIRST_USER_TYPE_OID && !BUILT_IN_TEXT_TYPE_OIDS.has(oid)),
+    numbersInJson: customOids.includes(INT4_TYPE_OID),
+  });
+}
+
+/** The branch of the `ix`-th query of a batch, whose parameters follow `offset` others. */
+function branchSql({ future }: BatchEntry, ix: number, offset: number, transport: TextTransport): string {
+  const sql = offset === 0 ? future._sql : renumberPlaceholders(future._sql, offset);
+  const meta = future._batchMeta;
+  const envelope = (items: string): string =>
+    `SELECT ${ix} AS __batch_ix, ${transport.numbersInJson ? `json_build_array(${ix}, ${items})` : items} AS __batch_items `;
+
+  if (!sendsTexts(meta)) {
+    // Nothing to send as text: the envelope as it always was, byte for byte
+    return `${envelope('coalesce(json_agg(row_to_json(__batch_q)), \'[]\'::json)')}FROM (\n${sql}\n) __batch_q`;
+  }
+
+  // The rows themselves, the texts of the values that need one with their types — see the class doc.
+  // The OFFSET 0 fence evaluates the query once per row. A branch whose one column PostgreSQL names
+  // itself gets the name its metadata addresses it by
+  const alias = meta!.columnAlias === undefined ? '' : `("${meta!.columnAlias.replace(/"/g, '""')}")`;
+
+  // `__batch_q.*`: the whole row even when the branch has a column named __batch_q (a bare name would be that column)
+  return envelope(`json_build_object(${typesSql(transport.domainOids)}, 'r', __batch_s.r, 'x', to_json(__batch_s.x))`)
+    + `FROM (SELECT coalesce(json_agg(__batch_q.*), '[]'::json) AS r, ${textsAndTypesSql(meta!.textColumns ?? [], meta!.runtimeTypedColumns ?? [], transport.typesArray, transport.rebuildsFromJson)} `
+    + `FROM (SELECT * FROM (\n${sql}\n) __batch_q0${alias} OFFSET 0) __batch_q) __batch_s`;
+}
+
+/** Whether a branch sends texts alongside its rows: its items arrive as { t: type OIDs, r: rows, x: texts }. */
+const sendsTexts = (meta: FutureBatchMeta | undefined): boolean => meta !== undefined
+  && ((meta.textColumns?.length ?? 0) > 0 || (meta.runtimeTypedColumns?.length ?? 0) > 0);
+
+/** What the StatementCache keeps the SQL of batches under. */
+const BATCHES = {};
+
+/** One statement of the queries of a batch, their parameters following each other. */
+function batchSql(entries: readonly BatchEntry[], transport: TextTransport): string {
+  const compose = (): string => {
+    let offset = 0;
+
+    return entries.map((entry, ix) => {
+      const branch = branchSql(entry, ix, offset, transport);
+      offset += entry.future._params.length;
+
+      return branch;
+    }).join('\nUNION ALL\n');
+  };
+
+  // Of queries that are built each time, it would be another one each time
+  if (!StatementCache.isEnabled() || !entries.every(({ future }) => (future as FutureQuery<any>)._prepared || StatementCache.keeps(future._sql))) {
+    return compose();
+  }
+
+  return StatementCache.statement(BATCHES, (shape) => {
+    shape.atom(transport.typesArray);
+    shape.names(transport.domainOids);
+    shape.atom(transport.numbersInJson);
+
+    for (const { future } of entries) {
+      const meta = future._batchMeta;
+      shape.atom(future._sql);
+      shape.atom(future._params.length);
+      shape.names(meta?.textColumns);
+      shape.names(meta?.runtimeTypedColumns);
+      shape.atom(meta?.columnAlias);
+    }
+  }, () => ({ sql: compose(), params: [], nestedPaths: NO_NESTED_PATHS })).sql;
+}
+
 /**
  * Collects heterogeneous queries and executes them in a SINGLE database round
  * trip as one UNION ALL statement of json envelopes:
@@ -210,6 +325,9 @@ function textsAndTypesSql(textColumns: readonly string[], typedColumns: readonly
  * text-sent value, and one catalog lookup; per row, one type test per runtime-typed
  * value, and the texts that are needed. A branch with no value to send as text is
  * the envelope above, byte for byte.
+ *
+ * A client that parses int4 itself may make anything of `__batch_ix`: its envelopes
+ * carry the number as well, `json_build_array(0, <items>)`, and it is read from there.
  *
  * Known limits of the JSON transport: a plain select's DECLARED date / timestamp /
  * timestamptz / bytea column is revived from its JSON form by the default drivers'
@@ -304,49 +422,9 @@ export class QueryBatch {
       }
     }
 
-    const branches: string[] = [];
-    const params: any[] = [];
-    // The branches that send texts alongside their rows: their items arrive as { t: type OIDs, r: rows, x: texts }
-    const typedBranches = new Set<number>();
-    // The types a value is handed to the client as its text for: those JSON cannot carry as the drivers
-    // deliver them, and those this client parses with a parser of its own. The server sends the texts of
-    // those whose JSON form does not give their text back (see JSON_TEXT_TYPE_OIDS) — of every one of them
-    // when the client parses json itself: the envelope IS json, so its parser runs on the rows and may hand
-    // back a date's ISO JSON form already made into something else (a reviver's Date); no text is rebuilt
-    // from such rows
-    const textTypeOids = new Set([...TEXT_TRANSPORT_TYPE_OIDS, ...client.customParsedTypeOids()]);
-    const rebuildsFromJson = !textTypeOids.has(JSON_TYPE_OID);
-    const textTypes = `'{${[...textTypeOids].filter((oid) => !rebuildsFromJson || !JSON_TEXT_TYPE_OIDS.has(oid)).join(',')}}'::oid[]`;
-    // The types of the text list a domain may be (see typesSql): the client's own below 16384
-    const domainTextOids = [...textTypeOids].filter((oid) => oid < FIRST_USER_TYPE_OID && !BUILT_IN_TEXT_TYPE_OIDS.has(oid));
-
-    this.entries.forEach((entry, ix) => {
-      const offset = params.length;
-      const branchSql = offset === 0 ? entry.future._sql : renumberPlaceholders(entry.future._sql, offset);
-      const meta = entry.future._batchMeta;
-      const textColumns = meta?.textColumns ?? [];
-      const typedColumns = meta?.runtimeTypedColumns ?? [];
-
-      if (textColumns.length === 0 && typedColumns.length === 0) {
-        // Nothing to send as text: the envelope as it always was, byte for byte
-        branches.push(`SELECT ${ix} AS __batch_ix, coalesce(json_agg(row_to_json(__batch_q)), '[]'::json) AS __batch_items FROM (\n${branchSql}\n) __batch_q`);
-      } else {
-        // The rows themselves, the texts of the values that need one with their types — see the class doc.
-        // The OFFSET 0 fence evaluates the query once per row. A branch whose one column PostgreSQL names
-        // itself gets the name its metadata addresses it by
-        const alias = meta?.columnAlias === undefined ? '' : `("${meta.columnAlias.replace(/"/g, '""')}")`;
-        typedBranches.add(ix);
-        // `__batch_q.*`: the whole row even when the branch has a column named __batch_q (a bare name would be that column)
-        branches.push(
-          `SELECT ${ix} AS __batch_ix, json_build_object(${typesSql(domainTextOids)}, 'r', __batch_s.r, 'x', to_json(__batch_s.x)) AS __batch_items `
-          + `FROM (SELECT coalesce(json_agg(__batch_q.*), '[]'::json) AS r, ${textsAndTypesSql(textColumns, typedColumns, textTypes, rebuildsFromJson)} `
-          + `FROM (SELECT * FROM (\n${branchSql}\n) __batch_q0${alias} OFFSET 0) __batch_q) __batch_s`
-        );
-      }
-      params.push(...entry.future._params);
-    });
-
-    const sql = branches.join('\nUNION ALL\n');
+    const transport = textTransportFor(client.customParsedTypeOids());
+    const sql = batchSql(this.entries, transport);
+    const params: any[] = this.entries.flatMap((entry) => entry.future._params);
     const execution = this.prepare === undefined ? undefined : { prepare: this.prepare };
     const result = executor ? await executor.query(sql, params, execution) : await client.query(sql, params, execution);
 
@@ -356,10 +434,11 @@ export class QueryBatch {
 
     for (const row of result.rows) {
       const raw = row.__batch_items;
-      const payload = typeof raw === 'string' ? JSON.parse(raw) : raw;
-      const ix = Number(row.__batch_ix);
+      const items = typeof raw === 'string' ? JSON.parse(raw) : raw;
+      const ix = Number(transport.numbersInJson ? items[0] : row.__batch_ix);
+      const payload = transport.numbersInJson ? items[1] : items;
 
-      if (typedBranches.has(ix)) {
+      if (sendsTexts(this.entries[ix].future._batchMeta)) {
         itemsByIx.set(ix, Array.isArray(payload?.r) ? payload.r : []);
         typesByIx.set(ix, branchTypes(payload));
 
@@ -380,7 +459,7 @@ export class QueryBatch {
       if (meta) {
         // The texts sent alongside the rows, parsed as this client's driver parses their types — for the
         // statement the branch runs standalone, which binds parameters when the branch has any
-        rows = applyBatchOverrides(rows, textsByIx.get(ix), meta, typesByIx.get(ix), client, textTypeOids, { parameterized: entry.future._params.length > 0 }, rebuildsFromJson);
+        rows = applyBatchOverrides(rows, textsByIx.get(ix), meta, typesByIx.get(ix), client, transport.oids, { parameterized: entry.future._params.length > 0 }, transport.rebuildsFromJson);
       }
 
       if (meta?.jsonRevivals) {

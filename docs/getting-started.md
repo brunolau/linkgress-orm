@@ -529,7 +529,7 @@ Each row is off or at its default unless you set it; details and trade-offs in
 | Named server-side prepared statements | off | `preparedStatements: true`, or `.withPreparedStatements(true \| false)` per query | `PostgresClient` only |
 | Per-query timeout | none | `.withTimeout(ms)` | `PostgresClient` only; other clients ignore it |
 | Stable statement text for list lookups | `inArray` renders one placeholder per value | `inArrayOpt` + `LinkgressConfig.inArrayOptThreshold` / `inArrayPadBuckets` | process-wide |
-| Query-build caching on hot paths | off | `MockRowCache.setEnabled(true)` | process-wide |
+| Query-build caching on hot paths | off | `StatementCache.setEnabled(true)`, `MockRowCache.setEnabled(true)` | process-wide |
 
 ## Pitfalls
 

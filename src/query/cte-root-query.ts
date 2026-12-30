@@ -24,12 +24,17 @@ import {
   mapAggregatedItems,
   nextChainId,
   projectionLiteralSql,
+  writeCteShape,
+  writeValueShape,
 } from './query-builder';
 import { parseOrderBy } from './query-utils';
 import { Subquery } from './subquery';
 import { projectedValueRoot, scalarSubqueryRead, selectorProjectingConditions } from './sql-functions';
 import { renderProjectedFragment } from './set-returning';
 import { forResultSet, valuesAt } from './shared-values';
+import { StatementCache } from './statement-cache';
+import { NO_NESTED_PATHS, once, SharedSelection } from './statement-shape';
+import type { StatementShape } from './statement-shape';
 import { UnionQueryBuilder } from './union-builder';
 import type { UnionLegBuilder } from './union-builder';
 
@@ -448,11 +453,24 @@ export class CteRootQueryBuilder<TRootColumns extends Record<string, any>, TSele
    * Build the SQL + ordered parameter array for this CTE-rooted query.
    * @internal
    */
-  buildQuery(): { sql: string; params: any[] } {
+  buildQuery(selection?: Record<string, any>): { sql: string; params: any[] } {
     if (!this.selector) {
       throw new Error('A selection is required. Call .select(...) before executing a CTE-rooted query.');
     }
 
+    if (!StatementCache.isEnabled()) {
+      return this.renderQuery(selection);
+    }
+
+    const evaluated = selection === undefined ? once(() => this.evaluateSelection()) : () => selection;
+
+    return StatementCache.statement(CteRootQueryBuilder, shape => {
+      shape.atom(this.client.supportsBinaryArrayResults());
+      this._writeShape(shape, evaluated, false);
+    }, () => ({ ...this.renderQuery(evaluated()), nestedPaths: NO_NESTED_PATHS }));
+  }
+
+  private renderQuery(evaluated: Record<string, any> | undefined): { sql: string; params: any[] } {
     const params: unknown[] = [];
     // Parameters of every CTE body come first, in WITH declaration order (root, then each join); each
     // body is renumbered from where ITS parameters land (a builder numbers its CTEs as one block: its
@@ -482,7 +500,7 @@ export class CteRootQueryBuilder<TRootColumns extends Record<string, any>, TSele
     const whereClause = this.buildWhereClause(ctx);
 
     // Build SELECT from the projection (root + joined CTE FieldRefs).
-    const selection = this.evaluateSelection();
+    const selection = evaluated ?? this.evaluateSelection();
     const selectParts = buildSelectParts(selection, ctx, this.rootName, false);
 
     let orderByClause = '';
@@ -516,12 +534,13 @@ export class CteRootQueryBuilder<TRootColumns extends Record<string, any>, TSele
 
   /** Execute and return all rows. */
   async toList(): Promise<TSelection[]> {
-    const { sql: sqlText, params } = this.buildQuery();
+    const selection = this.selector ? this.evaluateSelection() : undefined;
+    const { sql: sqlText, params } = this.buildQuery(selection);
     const result = this.executor
       ? await this.executor.query(sqlText, params)
       : await this.client.query(sqlText, params);
 
-    const rows = transformRows(result.rows, this.evaluateSelection());
+    const rows = transformRows(result.rows, selection!);
 
     // A selector returning one value reads as that value
     return (this.selectsSingleValue() ? rows.map(row => row[SCALAR_COLUMN]) : rows) as TSelection[];
@@ -568,7 +587,7 @@ export class CteRootQueryBuilder<TRootColumns extends Record<string, any>, TSele
    *
    * @internal
    */
-  private buildNestedSql(outerContext: SqlBuildContext): string {
+  private buildNestedSql(outerContext: SqlBuildContext, selection?: () => any): string {
     if (!this.selector) {
       throw new Error('A selection is required. Call .select(...) before using a CTE-rooted query as a subquery.');
     }
@@ -603,7 +622,7 @@ export class CteRootQueryBuilder<TRootColumns extends Record<string, any>, TSele
       fromClause = this.buildFromClause(outerContext);
       whereClause = this.buildWhereClause(outerContext);
       // The enclosing query reads these columns: literals render typed (untyped, `true` reached it as 'true')
-      selectParts = buildSelectParts(this.evaluateSelection(), outerContext, this.rootName, true);
+      selectParts = buildSelectParts(selection === undefined ? this.evaluateSelection() : selection(), outerContext, this.rootName, true);
     } finally {
       outerContext.hoistedCteNames = outerHoisted;
     }
@@ -756,14 +775,18 @@ export class CteRootQueryBuilder<TRootColumns extends Record<string, any>, TSele
         : TSelection,
     TMode
   > {
+    const selection = new SharedSelection(() => this.evaluateSelection());
     const sqlBuilder = (outerContext: SqlBuildContext & { tableAlias?: string }): string =>
-      this.buildNestedSql(outerContext);
+      this.buildNestedSql(outerContext, () => selection.take());
 
     const selectionMetadata = mode === 'table' ? this.evaluateSelection() : undefined;
     // A scalar subquery of one column reads like that column (see scalarSubqueryRead)
     const scalarRead = mode === 'scalar' ? scalarSubqueryRead(this.evaluateSelector()) : undefined;
 
-    return new Subquery(sqlBuilder, mode, selectionMetadata, this.outerFieldRefs(), scalarRead) as any;
+    const subquery = new Subquery(sqlBuilder, mode, selectionMetadata, this.outerFieldRefs(), scalarRead) as any;
+    subquery._shapeWriter = (shape: StatementShape): void => this._writeShape(shape, () => selection.read(), true);
+
+    return subquery;
   }
 
   /**
@@ -795,9 +818,79 @@ export class CteRootQueryBuilder<TRootColumns extends Record<string, any>, TSele
    * @internal UnionLegBuilder — this query as a union leg (in parentheses, its ORDER BY / LIMIT kept): its CTEs
    * are declared by the union (`_getAttachedCtes`), so it reads them by name.
    */
-  buildUnionSql(context: SqlBuildContext): string {
-    this.unionMetadata = { nestedPaths: new Set(), selectionResult: this.evaluateSelection() };
-    return this.buildNestedSql(context);
+  buildUnionSql(context: SqlBuildContext, selection?: () => any): string {
+    const selectionResult = selection === undefined ? this.evaluateSelection() : selection();
+    this.unionMetadata = { nestedPaths: new Set(), selectionResult };
+    return this.buildNestedSql(context, () => selectionResult);
+  }
+
+  /** The selection a union builds this leg with. @internal */
+  _evaluateUnionLeg(): any {
+    return this.evaluateSelection();
+  }
+
+  /** Writes down what this leg of a union renders, see StatementShape. @internal */
+  _writeUnionLeg(shape: StatementShape, selection: () => any): void {
+    this._writeShape(shape, selection, true);
+    shape.reads({
+      _readPlan: () => undefined,
+      _adoptReadPlan: () => {
+        this.unionMetadata = { nestedPaths: NO_NESTED_PATHS, selectionResult: selection() };
+      },
+    });
+  }
+
+  /** Writes down what this query renders, see StatementShape. @internal */
+  _writeShape(shape: StatementShape, selection: () => any, typedConstants: boolean): void {
+    if (this.selector === undefined) {
+      shape.refuse('a query over a CTE without a selection');
+      return;
+    }
+
+    const outerTypedConstants = shape.typedConstants;
+    shape.typedConstants = typedConstants;
+    shape.atom(CteRootQueryBuilder);
+    shape.atom(this.rootAlias);
+    shape.chain(this.chainId);
+    const ctes = this.collectCtes();
+    shape.atom(ctes.length);
+
+    for (const cte of ctes) {
+      writeCteShape(shape, cte);
+    }
+
+    writeCteShape(shape, this.rootCte);
+    shape.atom(this.joinSteps.length);
+
+    for (const { type, cte, condition } of this.joinSteps) {
+      shape.atom(type);
+      writeCteShape(shape, cte);
+
+      if (condition === undefined) {
+        shape.atom(-1);
+      } else {
+        shape.node(condition);
+      }
+    }
+
+    shape.atom(this.whereConds.length);
+
+    for (const condition of this.whereConds) {
+      shape.node(condition);
+    }
+
+    shape.atom(this.orderByFields.length);
+
+    for (const { field, direction } of this.orderByFields) {
+      shape.atom(field);
+      shape.atom(direction);
+    }
+
+    shape.atom(this.limitValue);
+    shape.atom(this.offsetValue);
+    shape.atom(this.lockClause);
+    writeValueShape(shape, selection());
+    shape.typedConstants = outerTypedConstants;
   }
 
   /** @internal UnionLegBuilder */

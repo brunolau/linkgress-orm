@@ -1,6 +1,51 @@
 import { afterAll, describe, expect, test } from 'bun:test';
-import { MockRowCache } from '../../src';
+import { createCustomType, DbColumn, DbContext, DbEntity, DbEntityTable, DbModelConfig, eq, integer, MockRowCache, varchar } from '../../src';
 import { withDatabase, seedTestData } from '../utils/test-database';
+
+/** Two more models over the table `users`: how they name its column `username`, and how they read it, is their own. */
+class Member extends DbEntity {
+	id!: DbColumn<number>;
+	login!: DbColumn<string>;
+}
+
+class Contact extends DbEntity {
+	id!: DbColumn<number>;
+	name!: DbColumn<string>;
+}
+
+const loud = createCustomType<{ data: string; driverData: string }>({
+	dataType: () => 'varchar(100)',
+	toDriver: value => value!.toLowerCase(),
+	fromDriver: value => value!.toUpperCase(),
+});
+
+class MemberDatabase extends DbContext {
+	get members(): DbEntityTable<Member> {
+		return this.table(Member);
+	}
+
+	protected override setupModel(model: DbModelConfig): void {
+		model.entity(Member, entity => {
+			entity.toTable('users');
+			entity.property(e => e.id).hasType(integer('id').primaryKey());
+			entity.property(e => e.login).hasType(varchar('username', 100)).hasCustomMapper(loud);
+		});
+	}
+}
+
+class ContactDatabase extends DbContext {
+	get contacts(): DbEntityTable<Contact> {
+		return this.table(Contact);
+	}
+
+	protected override setupModel(model: DbModelConfig): void {
+		model.entity(Contact, entity => {
+			entity.toTable('users');
+			entity.property(e => e.id).hasType(integer('id').primaryKey());
+			entity.property(e => e.name).hasType(varchar('username', 100));
+		});
+	}
+}
 
 /**
  * MockRowCache static switch: the cross-row descriptor cache is OPT-IN, off by default,
@@ -109,6 +154,40 @@ describe('MockRowCache static switch', () => {
 			expect(Object.keys(Object.getPrototypeOf(first))).toContain('username');
 			// Per-row state stays per row: the FieldRef built on `first` is not `second`'s.
 			expect(first.username).not.toBe(second.username);
+		});
+	});
+
+	test('two models over one table each read their own row; two contexts of one model share it; reset() drops it', async () => {
+		await withDatabase(async (db) => {
+			await seedTestData(db);
+
+			const members = new MemberDatabase(db.getClient());
+			const contacts = new ContactDatabase(db.getClient());
+			const alice = (from: MemberDatabase) => from.members
+				.where(m => eq(m.login, 'ALICE'))
+				.select(m => ({ login: m.login, names: Object.keys(m) }))
+				.toList();
+			const readBoth = async () => {
+				expect(await alice(members)).toMatchObject([{ login: 'ALICE', names: ['id', 'login'] }]);
+				expect(await contacts.contacts.where(c => eq(c.name, 'alice')).select(c => ({ name: c.name, names: Object.keys(c) })).toList())
+					.toMatchObject([{ name: 'alice', names: ['id', 'name'] }]);
+			};
+
+			MockRowCache.reset();
+			MockRowCache.setEnabled(true);
+			await readBoth();
+			const { entries } = MockRowCache.diagnostics();
+			await readBoth();
+			await alice(new MemberDatabase(db.getClient()));
+			expect(MockRowCache.diagnostics().entries).toBe(entries);
+
+			// switched off, and on again: nothing of before is left
+			MockRowCache.reset();
+			await readBoth();
+			expect(MockRowCache.diagnostics().entries).toBe(0);
+			MockRowCache.setEnabled(true);
+			await alice(members);
+			expect(MockRowCache.diagnostics().entries).toBe(entries / 2);
 		});
 	});
 

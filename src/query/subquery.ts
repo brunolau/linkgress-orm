@@ -1,5 +1,6 @@
 import { WhereConditionBase, SqlBuildContext, FieldRef, SqlFragment } from './conditions';
 import type { FieldLike } from './conditions';
+import type { StatementShape } from './statement-shape';
 import type { DbColumn } from '../entity/db-column';
 
 /** How a projection reads a scalar subquery's value: through a mapper, or as a column of a type. @internal */
@@ -27,16 +28,16 @@ export class Subquery<TResult = any, TMode extends 'scalar' | 'array' | 'table' 
   /**
    * Selection metadata - preserves SqlFragments with mappers for table subqueries
    */
-  private selectionMetadata?: Record<string, any>;
+  private selectionMetadata?: Record<string, any> | (() => Record<string, any> | undefined);
 
   /**
    * Field refs from outer queries used inside this subquery's WHERE condition.
    * These need to be propagated to the outer query so it can add necessary JOINs.
    */
-  private outerFieldRefs: FieldRef[] = [];
+  private outerFieldRefs: FieldRef[] | (() => FieldRef[]);
 
   /** How a projection reads this scalar subquery's value (see {@link getScalarRead}). */
-  private scalarRead?: ScalarSubqueryRead;
+  private scalarRead?: ScalarSubqueryRead | (() => ScalarSubqueryRead | undefined);
 
   /**
    * Phantom type marker for type checking
@@ -47,9 +48,9 @@ export class Subquery<TResult = any, TMode extends 'scalar' | 'array' | 'table' 
   constructor(
     sqlBuilder: (context: SqlBuildContext & { tableAlias?: string }) => string,
     mode: TMode = 'table' as TMode,
-    selectionMetadata?: Record<string, any>,
-    outerFieldRefs?: FieldRef[],
-    scalarRead?: ScalarSubqueryRead
+    selectionMetadata?: Record<string, any> | (() => Record<string, any> | undefined),
+    outerFieldRefs?: FieldRef[] | (() => FieldRef[]),
+    scalarRead?: ScalarSubqueryRead | (() => ScalarSubqueryRead | undefined)
   ) {
     this.sqlBuilder = sqlBuilder;
     this.__mode = mode;
@@ -63,8 +64,25 @@ export class Subquery<TResult = any, TMode extends 'scalar' | 'array' | 'table' 
    */
   as(alias: string): Subquery<TResult, TMode> {
     const clone = new Subquery<TResult, TMode>(this.sqlBuilder, this.__mode as TMode, this.selectionMetadata, this.outerFieldRefs, this.scalarRead);
+    clone._shapeWriter = this._shapeWriter;
     clone.alias = alias;
     return clone;
+  }
+
+  /** What writes down the SQL `buildSql()` renders, set by the query the subquery was made of. @internal */
+  _shapeWriter?: (shape: StatementShape) => void;
+
+  /** @internal */
+  writeShape(shape: StatementShape): void {
+    if (this._shapeWriter === undefined) {
+      shape.refuse('a subquery of this kind has no shape');
+      return;
+    }
+
+    shape.atom(this.constructor);
+    shape.atom(this.__mode);
+    shape.atom(this.alias);
+    this._shapeWriter(shape);
   }
 
   /**
@@ -98,6 +116,10 @@ export class Subquery<TResult = any, TMode extends 'scalar' | 'array' | 'table' 
    * `.mapWith()`. @internal
    */
   getScalarRead(): ScalarSubqueryRead | undefined {
+    if (typeof this.scalarRead === 'function') {
+      this.scalarRead = this.scalarRead();
+    }
+
     return this.scalarRead;
   }
 
@@ -112,7 +134,7 @@ export class Subquery<TResult = any, TMode extends 'scalar' | 'array' | 'table' 
    * Get the selection metadata (preserves SqlFragments with mappers)
    */
   getSelectionMetadata(): Record<string, any> | undefined {
-    return this.selectionMetadata;
+    return typeof this.selectionMetadata === 'function' ? this.selectionMetadata() : this.selectionMetadata;
   }
 
   /**
@@ -120,7 +142,7 @@ export class Subquery<TResult = any, TMode extends 'scalar' | 'array' | 'table' 
    * These need to be propagated to the outer query for JOIN detection.
    */
   getOuterFieldRefs(): FieldRef[] {
-    return this.outerFieldRefs;
+    return typeof this.outerFieldRefs === 'function' ? this.outerFieldRefs() : this.outerFieldRefs;
   }
 
   /**
@@ -241,6 +263,12 @@ abstract class ExistsConditionBase extends SqlFragment<boolean> {
     this.resolved = resolveExistsSource(fnName, source);
   }
 
+  /** @internal */
+  override writeShape(shape: StatementShape): void {
+    shape.atom(this.constructor);
+    shape.node(this.resolved);
+  }
+
   override getFieldRefs(): FieldRef[] {
     return this.resolved instanceof Subquery
       ? this.resolved.getOuterFieldRefs()
@@ -313,6 +341,13 @@ export class InSubqueryCondition<T> extends WhereConditionBase {
     return [this.field];
   }
 
+  /** @internal */
+  override writeShape(shape: StatementShape): void {
+    shape.atom(this.constructor);
+    this.writeField(shape, this.field);
+    shape.node(this.subquery);
+  }
+
   buildSql(context: SqlBuildContext): string {
     const fieldName = this.getDbColumnName(this.field);
     const subquerySql = this.subquery.buildSql(context);
@@ -333,6 +368,13 @@ export class NotInSubqueryCondition<T> extends WhereConditionBase {
 
   override getFieldRefs(): FieldRef[] {
     return [this.field];
+  }
+
+  /** @internal */
+  override writeShape(shape: StatementShape): void {
+    shape.atom(this.constructor);
+    this.writeField(shape, this.field);
+    shape.node(this.subquery);
   }
 
   buildSql(context: SqlBuildContext): string {
@@ -357,6 +399,14 @@ export class ScalarSubqueryComparison<T> extends WhereConditionBase {
 
   override getFieldRefs(): FieldRef[] {
     return [this.field];
+  }
+
+  /** @internal */
+  override writeShape(shape: StatementShape): void {
+    shape.atom(this.constructor);
+    shape.atom(this.operator);
+    this.writeField(shape, this.field);
+    shape.node(this.subquery);
   }
 
   buildSql(context: SqlBuildContext): string {

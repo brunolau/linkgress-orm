@@ -5,6 +5,9 @@
  * modules are replaced by the real drivers wrapped so that every connection uses an in-process socket
  * to this process's database (see tests/memory). The untouched drivers stay reachable as
  * `globalThis.__linkgressRealDrivers` for tests that talk to both (tests/memory/sql-parity.test.ts).
+ *
+ * LINKGRESS_TEST_STATEMENT_CACHE=on runs the file with the StatementCache on; `verify` also builds every statement
+ * and fails the test whose kept one is not the same.
  */
 import 'dotenv/config';
 import { spawnSync } from 'node:child_process';
@@ -12,6 +15,7 @@ import { existsSync, mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
 import { afterAll, afterEach, beforeAll, beforeEach, expect, mock } from 'bun:test';
+import { StatementCache } from '../src';
 import { installParamAudit } from './utils/param-audit';
 import { disposeSharedDatabase } from './utils/test-database';
 
@@ -52,6 +56,13 @@ if (memoryMode) {
 // it references (tests/utils/param-audit.ts): refused before it is sent, naming the statement and the
 // parameters, on every engine and driver alike.
 installParamAudit();
+
+const statementCache = process.env.LINKGRESS_TEST_STATEMENT_CACHE;
+
+if (statementCache === 'on' || statementCache === 'verify') {
+  StatementCache.setEnabled(true);
+  StatementCache.setVerifying(statementCache === 'verify');
+}
 
 if (process.env.LINKGRESS_TEST_RECORD_DIR) {
   // the statement recorder (tests/utils/query-recorder.ts) keys statements by test; Bun has no

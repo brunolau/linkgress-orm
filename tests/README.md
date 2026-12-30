@@ -64,6 +64,7 @@ bun tests/run.ts tests/queries                  # a directory (or files, or path
 bun tests/run.ts grouping --memory              # files whose path contains "grouping", in memory
 bun run test:single "should group by single field"   # --test-name-pattern
 bun tests/run.ts --memory --thread              # memory databases hosted in worker threads
+bun tests/run.ts --memory --statement-cache verify   # StatementCache on, each kept statement compared with a new build (on, off)
 bun tests/run.ts --driver postgres              # the suite on PostgresClient (also: bun, pglite, pg — default)
 bun tests/run.ts --memory --jobs 4              # parallel files in memory / PGlite runs (default: half the cores)
 bun tests/run.ts --pg-jobs 1                    # PostgreSQL files one at a time on DB_NAME (default: 6 worker databases)
@@ -94,10 +95,24 @@ the run. With `--pg-jobs 1` the files that use the real server even in memory mo
 (`tests/memory/sql-parity.test.ts`) wait for the PostgreSQL run, which then uses `DB_NAME` itself; the SQL
 parity test may not skip itself in a parity run. `npm publish` runs it (`prepublishOnly`).
 
+The in-memory half of a parity run has the `StatementCache` on and compares: every statement is built as well, and
+a kept one that is not the same fails the test (`--statement-cache off` turns that off). So the suite runs with
+the cache and without it, and both have to give the same outcomes.
+
 `tests/memory/sql-parity.test.ts` checks the database itself statement by statement: each case of the
 corpus runs on PostgreSQL and on a fresh in-memory database, and the command tags, row counts, column
 names and types, rows (as the text PostgreSQL sends) or errors (code, message, detail, hint, position)
 must be identical.
+
+### Random queries
+
+`tests/queries/statement-cache-random.test.ts` builds 100 random queries (`tests/utils/random-query.ts`), each of them
+20 more times with one of its decisions changed, and compares what is sent and what comes back with the
+`StatementCache` on and off. The numbers are the same in every run. After a change to a query node, search further:
+
+```bash
+LINKGRESS_TEST_SEED=7 LINKGRESS_TEST_QUERIES=5000 bun tests/run.ts statement-cache-random --memory
+```
 
 ## VS Code Debugging
 

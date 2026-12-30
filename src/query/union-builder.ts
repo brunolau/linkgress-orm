@@ -11,6 +11,10 @@ import { Subquery } from './subquery';
 import type { DbCte } from './cte-builder';
 import { assertStatementLevelCtes, cteDeclarationAt, declareStatementCtes, isStatementCte, sameCteDefinition, withCteDependencies } from './cte-builder';
 import { scalarSubqueryRead } from './sql-functions';
+import { StatementCache } from './statement-cache';
+import type { BuiltStatement } from './statement-cache';
+import { NO_NESTED_PATHS, once, SharedSelection } from './statement-shape';
+import type { StatementShape } from './statement-shape';
 
 /**
  * Union type: UNION removes duplicates, UNION ALL keeps all rows
@@ -25,7 +29,7 @@ export type UnionType = 'UNION' | 'UNION ALL';
  * in tests) skip those steps.
  */
 export interface UnionLegBuilder {
-  buildUnionSql: (context: SqlBuildContext) => string;
+  buildUnionSql: (context: SqlBuildContext, selection?: () => any) => string;
   /** @internal */
   _consumeUnionMetadata?(): { nestedPaths: Set<string>; selectionResult: any } | undefined;
   /** @internal */
@@ -52,6 +56,10 @@ export interface UnionLegBuilder {
    * leg's do, as a CTE body's and a scalar subquery's. @internal
    */
   _unionSelection?(): Record<string, any>;
+  /** @internal The selection the leg is built with, evaluated once for its shape and its SQL. */
+  _evaluateUnionLeg?(): any;
+  /** @internal What the leg renders, see StatementShape. */
+  _writeUnionLeg?(shape: StatementShape, selection: () => any): void;
 }
 
 /**
@@ -59,7 +67,7 @@ export interface UnionLegBuilder {
  */
 interface UnionComponent {
   /** Function that builds the SQL for this query component */
-  buildSql: (context: SqlBuildContext) => string;
+  buildSql: (context: SqlBuildContext, selection?: () => any) => string;
   /** The union type to use before this query (not used for the first query) */
   unionType?: UnionType;
   /** Owner reference so post-fetch processing can call back into the builder. */
@@ -153,7 +161,7 @@ export class UnionQueryBuilder<TSelection> {
     this.client = client;
     this.executor = executor;
     this.components.push({
-      buildSql: (ctx) => firstQuery.buildUnionSql(ctx),
+      buildSql: (ctx, selection) => firstQuery.buildUnionSql(ctx, selection),
       ownerBuilder: firstQuery,
     });
   }
@@ -199,7 +207,7 @@ export class UnionQueryBuilder<TSelection> {
   union(query: UnionLegBuilder): UnionQueryBuilder<TSelection> {
     const newBuilder = this.clone();
     newBuilder.components.push({
-      buildSql: (ctx) => query.buildUnionSql(ctx),
+      buildSql: (ctx, selection) => query.buildUnionSql(ctx, selection),
       unionType: 'UNION',
       ownerBuilder: query,
     });
@@ -225,7 +233,7 @@ export class UnionQueryBuilder<TSelection> {
   unionAll(query: UnionLegBuilder): UnionQueryBuilder<TSelection> {
     const newBuilder = this.clone();
     newBuilder.components.push({
-      buildSql: (ctx) => query.buildUnionSql(ctx),
+      buildSql: (ctx, selection) => query.buildUnionSql(ctx, selection),
       unionType: 'UNION ALL',
       ownerBuilder: query,
     });
@@ -298,7 +306,12 @@ export class UnionQueryBuilder<TSelection> {
     // _consumeUnionMetadata. We read it back AFTER buildSql finishes (and
     // before query execution — order doesn't actually matter, just consume
     // before another buildSql wipes it).
-    const { sql, params } = this.buildSql();
+    const { sql, params } = this.statement('rows', selections => {
+      const context: SqlBuildContext = { paramCounter: 1, params: [] };
+      const { withClause, body } = this.buildSqlParts(context, false, selections);
+
+      return { sql: withClause ? `${withClause}\n${body}` : body, params: context.params };
+    });
 
     // First-leg metadata is canonical for post-processing because UNION
     // requires every leg to project the same column shape. If the first leg
@@ -487,10 +500,14 @@ export class UnionQueryBuilder<TSelection> {
     transformFn: (rows: any[]) => TSelection[];
     batchMeta: FutureBatchMeta;
   } {
-    const context: SqlBuildContext = { paramCounter: 1, params: [] };
-    const { withClause, body, dataModifying } = this.buildSqlParts(context, false);
-    const sql = withClause ? `${withClause}\n${body}` : body;
-    const params = context.params;
+    let dataModifying: string | undefined;
+    const { sql, params } = this.statement('rows', selections => {
+      const context: SqlBuildContext = { paramCounter: 1, params: [] };
+      const parts = this.buildSqlParts(context, false, selections);
+      dataModifying = parts.dataModifying;
+
+      return { sql: parts.withClause ? `${parts.withClause}\n${parts.body}` : parts.body, params: context.params };
+    });
 
     let firstLegMeta: { nestedPaths: Set<string>; selectionResult: any } | undefined;
     let firstLegOwner: UnionLegBuilder | undefined;
@@ -566,8 +583,20 @@ export class UnionQueryBuilder<TSelection> {
    * declares one (the WITH then leads the statement — see below).
    */
   private buildCountStatement(): { sql: string; params: any[]; dataModifying: string | undefined } {
+    let dataModifying: string | undefined;
+    const { sql, params } = this.statement('count', selections => {
+      const built = this.renderCountStatement(selections);
+      dataModifying = built.dataModifying;
+
+      return built;
+    });
+
+    return { sql, params, dataModifying };
+  }
+
+  private renderCountStatement(selections: ReadonlyArray<() => any> | undefined): { sql: string; params: any[]; dataModifying: string | undefined } {
     const context: SqlBuildContext = { paramCounter: 1, params: [] };
-    const { withClause, body, dataModifying } = this.buildSqlParts(context, false);
+    const { withClause, body, dataModifying } = this.buildSqlParts(context, false, selections);
     const params = context.params;
 
     // A data-modifying CTE must be declared by the statement's OWN WITH — PostgreSQL refuses it inside the
@@ -594,8 +623,8 @@ export class UnionQueryBuilder<TSelection> {
    *
    * @internal
    */
-  buildSql(outerContext: SqlBuildContext): string;
-  buildSql(outerContext?: SqlBuildContext): { sql: string; params: any[] } | string {
+  buildSql(outerContext: SqlBuildContext, selections?: ReadonlyArray<() => any>): string;
+  buildSql(outerContext?: SqlBuildContext, selections?: ReadonlyArray<() => any>): { sql: string; params: any[] } | string {
     const isNested = outerContext !== undefined;
     const context: SqlBuildContext = isNested
       ? outerContext
@@ -604,7 +633,7 @@ export class UnionQueryBuilder<TSelection> {
           params: [],
         };
 
-    const { withClause, body } = this.buildSqlParts(context, isNested);
+    const { withClause, body } = this.buildSqlParts(context, isNested, selections);
     const sql = withClause ? `${withClause}\n${body}` : body;
 
     if (isNested) {
@@ -619,7 +648,7 @@ export class UnionQueryBuilder<TSelection> {
    * the union below it (with ORDER BY / LIMIT / OFFSET); `dataModifying` names the first data-modifying CTE
    * that WITH declares, when it declares one. The parameters land in `context` in the statement's order — the WITH's first.
    */
-  private buildSqlParts(context: SqlBuildContext, isNested: boolean): { withClause: string; body: string; dataModifying: string | undefined } {
+  private buildSqlParts(context: SqlBuildContext, isNested: boolean, selections?: ReadonlyArray<() => any>): { withClause: string; body: string; dataModifying: string | undefined } {
     // Hoist the legs' attached CTEs to STATEMENT level.
     //
     // Every leg renders its own `WITH` prefix and this builder wraps each leg in
@@ -711,7 +740,7 @@ export class UnionQueryBuilder<TSelection> {
         }
 
         // Each component query should be wrapped in parentheses
-        const componentSql = component.buildSql(context);
+        const componentSql = component.buildSql(context, selections?.[i]);
         sqlParts.push(`(${componentSql})`);
       }
     } finally {
@@ -785,22 +814,74 @@ export class UnionQueryBuilder<TSelection> {
     TMode extends 'scalar' ? TSelection : TMode extends 'array' ? TSelection[] : TSelection,
     TMode
   > {
+    const selections = this.components.map(({ ownerBuilder }) => new SharedSelection(() => ownerBuilder?._evaluateUnionLeg?.()));
     const sqlBuilder = (outerContext: SqlBuildContext & { tableAlias?: string }): string => {
       // Reuse the outer context so $1, $2, ... numbering and the params array
       // chain across the whole composite statement.
-      return this.buildSql(outerContext);
+      return this.buildSql(outerContext, selections.map(selection => () => selection.take()));
     };
     // Every leg's correlations to the enclosing query, as a single SELECT's subquery reports its
     // own: a leg reading `outer.nav.col` needs the enclosing query to JOIN that navigation.
     const outerFieldRefs = this.components.flatMap(component => component.ownerBuilder?._getOuterFieldRefs?.() ?? []);
     // A scalar union of one column reads like the first leg's column (see scalarSubqueryRead)
-    const scalarRead = mode === 'scalar' ? scalarSubqueryRead(this.firstLegSelection()) : undefined;
+    const scalarRead = mode === 'scalar' ? once(() => scalarSubqueryRead(this.firstLegSelection())) : undefined;
     // A table union's columns read and bind like the first leg's (its mapper, its SQL type), as a select's table
     // subquery keeps its own selection: without it a joined union's mapped column read the driver value and bound a
     // compared value raw (a Date against an integer column)
-    const selectionMetadata = mode === 'table' ? this.firstLegSelection() : undefined;
+    const selectionMetadata = mode === 'table' ? once(() => this.firstLegSelection()) : undefined;
+    const subquery = new Subquery(sqlBuilder, mode, selectionMetadata, outerFieldRefs, scalarRead) as any;
+    subquery._shapeWriter = (shape: StatementShape): void => this._writeShape(shape, selections.map(selection => () => selection.read()));
 
-    return new Subquery(sqlBuilder, mode, selectionMetadata, outerFieldRefs, scalarRead) as any;
+    return subquery;
+  }
+
+  /** The statement `build` gives, from the kept SQL when a union of the same shape was built before (see StatementCache). */
+  private statement(
+    kind: 'rows' | 'count',
+    build: (selections: ReadonlyArray<() => any> | undefined) => { sql: string; params: any[] }
+  ): { sql: string; params: any[] } {
+    if (!StatementCache.isEnabled()) {
+      return build(undefined);
+    }
+
+    const selections = this.components.map(({ ownerBuilder }) => once(() => ownerBuilder?._evaluateUnionLeg?.()));
+
+    return StatementCache.statement((this.components[0]?.ownerBuilder as any)?.schema ?? UnionQueryBuilder, shape => {
+      shape.atom(kind);
+      shape.atom(this.client.supportsBinaryArrayResults());
+      this._writeShape(shape, selections);
+
+      if (shape.dataModifying) {
+        shape.refuse('a union with a data-modifying CTE');
+      }
+    }, (): BuiltStatement => ({ ...build(selections), nestedPaths: NO_NESTED_PATHS }));
+  }
+
+  /** Writes down what this union renders, see StatementShape. @internal */
+  _writeShape(shape: StatementShape, selections: ReadonlyArray<() => any>): void {
+    shape.atom(UnionQueryBuilder);
+    shape.atom(this.limitValue);
+    shape.atom(this.offsetValue);
+    shape.atom(this.orderByFields.length);
+
+    for (const { field, direction } of this.orderByFields) {
+      shape.atom(field);
+      shape.atom(direction);
+    }
+
+    shape.atom(this.components.length);
+
+    for (let i = 0; i < this.components.length; i++) {
+      const { unionType, ownerBuilder } = this.components[i];
+      shape.atom(unionType);
+
+      if (ownerBuilder?._writeUnionLeg === undefined) {
+        shape.refuse('a union leg of another kind');
+        return;
+      }
+
+      ownerBuilder._writeUnionLeg(shape, selections[i]);
+    }
   }
 
   /**

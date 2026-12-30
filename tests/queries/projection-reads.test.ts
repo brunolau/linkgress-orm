@@ -126,6 +126,26 @@ describe('nested objects', () => {
     });
   });
 
+  test('a member read through a getter, after a plain one', async () => {
+    await withDatabase(async db => {
+      await seedTestData(db);
+
+      const row = await db.posts
+        .where(p => eq(p.title, 'Bob Post'))
+        .select(p => ({
+          meta: {
+            title: p.title,
+            get time() {
+              return p.publishTime;
+            },
+          },
+        }))
+        .first();
+
+      expect(row!.meta).toEqual({ title: 'Bob Post', time: bobPostTime });
+    });
+  });
+
   test('the row a where() hands on, projected whole, reads through its mappers', async () => {
     await withDatabase(async db => {
       const { users } = await seedTestData(db);
